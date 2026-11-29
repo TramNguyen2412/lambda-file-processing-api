@@ -643,6 +643,21 @@ Sử dụng **1 Lambda function** (`lambda-file-api-maintenance`, `src/handlers/
   * **Concurrent (`concurrent=1..6`):** Cả 6 request song song vẫn được định tuyến vào cùng warm container `3a6f86c9` (`source=container-cache`) do thời gian phản hồi từ RAM rất ngắn. Điều này phản ánh thực tế rằng số lượng container đồng thời phụ thuộc vào tốc độ xử lý và độ trùng thời điểm của request, không cố định.
   * *Phạm vi chưa kiểm tra trực tiếp trên AWS:* Chưa thực hiện nâng cấp live Layer v1 → v2 và bài test chờ 31 giây hết hạn TTL sau khi `UPDATE` DB trên AWS (đã kiểm chứng ở local test suite).
 
+### 7.5. Phase 6C (Optional) — ElastiCache Redis Shared Cache (`Deployed to AWS & Tested`)
+
+* **Hạ tầng đã triển khai (`infra/52-elasticache.sh`):**
+  * **Cluster:** `lambda-file-api-redis` (`cache.t4g.micro`, engine `redis`, endpoint `lambda-file-api-redis.xdvixy.0001.apse2.cache.amazonaws.com:6379`), gắn Security Group `sg-0c1334c60aea53be6` mở TCP `6379` từ `SG_LAMBDA` (`sg-066d3bf704547d093`).
+  * **Kiến trúc L1 + L2 (`src/lib/redis.ts`, `src/handlers/fileQuery.ts`):** `GET /file/{id}` kiểm tra **L1 Container Cache** → **L2 ElastiCache Redis** (TTL 30s) → **PostgreSQL** (`database`), ghi ngược vào cả L2 và L1. `ioredis` cấu hình `connectTimeout=1000ms`, `commandTimeout=500ms`, `maxRetriesPerRequest=1`, tự fallback về PostgreSQL khi Redis lỗi.
+* **Kết quả đo hiệu năng thực tế trên AWS (`infra/53-redis-test.sh`, `fileId=01b57c54-2d9e-4706-9875-41924b26cd92`):**
+
+| Tầng đọc dữ liệu | Nguồn (`source`) | `latencyMs` đo được | Ghi chú |
+| :--- | :---: | :---: | :--- |
+| **1. Cold / DB Miss** (lần đầu, Secrets Manager + PG pool init) | `database` | `779 ms` | `containerId=e481dfbe`; ghi ngược vào Redis + L1 |
+| **2. L2 ElastiCache Hit** (`?skipLocalCache=true`, 3 lần) | `elasticache-redis` | `1 ms`, `2 ms`, `2 ms` | Dùng chung được giữa các Lambda containers |
+| **3. L1 Container Cache Hit** (2 lần) | `container-cache` | `1 ms`, `0 ms` | In-process RAM, chỉ có hiệu lực trên cùng container |
+
+* **Kiểm thử cục bộ bổ sung (`npm run test:phase6` mục 7):** Xác minh 2 container L1 tách biệt chia sẻ được dữ liệu qua L2 Redis (`0` DB query ở container thứ 2) và tự fallback về PostgreSQL khi Redis bị ngắt kết nối.
+
 ---
 
 ## 8. Kiến trúc Tổng thể và Kết quả Kỹ thuật Tổng hợp
@@ -656,7 +671,7 @@ Hệ thống `lambda-file-processing-api` tiến hóa từ API đồng bộ đơ
 3. **Reprocessing & Cô lập lỗi (Phase 3):** `POST /process-job` chuyển nguyên tử `failed/timeout → pending` và đẩy vào SQS (`VisibilityTimeout=900s`, `maxReceiveCount=3` → DLQ), tái sử dụng `processExcelFile` kèm `processing_jobs` (`180s` stale recovery).
 4. **Fan-out & Outbox (Phase 4):** Bật `SNS_TOPIC_ARN` ghi `outbox` (`FILE_PROCESSED` / `FILE_FAILED`) trong cùng transaction với `file_jobs`, publish qua SNS VPC Endpoint tới `audit-queue` (`processed`, `failed`) và `summary-queue` (`processed`), deduplicate độc lập qua `consumer_processed_events`.
 5. **Tự động bảo trì & Phục hồi (Phase 5):** EventBridge Scheduler (`daily-maintenance` `cron(0 1 * * ? *) UTC` và `outbox-recovery` `rate(5 minutes) UTC`) dọn `audit_logs > 30 ngày`, timeout job kẹt `> 1 giờ`, và retry `outbox` bằng `FOR UPDATE SKIP LOCKED` + `lease_token`.
-6. **Code Reuse & Caching (Phase 6):** Tách `pg`, `pg-helper`, `logger`, `response-builder` vào Lambda Layer `lambda-file-api-common:1` (`164K`) và dùng bounded LRU/TTL container cache (30s) trên `GET /file/{id}`.
+6. **Code Reuse & Caching (Phase 6):** Tách `pg`, `pg-helper`, `logger`, `response-builder` vào Lambda Layer `lambda-file-api-common:1` (`164K`), dùng bounded LRU/TTL L1 container cache (30s, `0–1 ms`) trên `GET /file/{id}`, và bổ sung L2 ElastiCache Redis `cache.t4g.micro` (`1–2 ms` vs `779 ms` cold DB miss).
 
 ### 8.2. Kết luận và Giới hạn Ghi nhận
 * **Kết quả đã kiểm chứng:** Toàn bộ 6 phases đã chạy và xác minh end-to-end trên AWS (`ap-southeast-2`) kèm bộ kiểm thử cục bộ (`test:local` 4/4, `test:phase2` 8/8, `test:phase3` 5/5, `test:phase4` 5/5, `test:phase5` 4/4, `test:phase6` 6/6).
