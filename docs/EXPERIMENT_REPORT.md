@@ -1,9 +1,9 @@
-# Báo cáo Thực nghiệm Tổng hợp: Hệ thống Xử lý File Serverless trên AWS
+# Báo cáo Thực nghiệm & Triển khai Hệ thống: `lambda-file-processing-api`
 
 > **Dự án:** `lambda-file-processing-api` — AWS Serverless File Processing System  
 > **Đối tượng xem xét:** Báo cáo kỹ thuật phục vụ review cùng Mentor (Mr. Thang)  
-> **Runtime & Nền tảng:** Node.js 24 (`nodejs24.x`), TypeScript, AWS Lambda, API Gateway HTTP API, Lambda Function URLs (Phase 1); mở rộng sang S3, RDS PostgreSQL, SQS, SNS, EventBridge Scheduler, Lambda Layer & Cache (Phase 2–6)  
-> **Trạng thái tổng thể:** Phase 1 **Hoàn thành & Đã kiểm thử trên AWS** (21/21 test cases PASS + Benchmark Giai đoạn 06) · Phase 2–6 **Chưa triển khai (Planned)**
+> **Runtime & Nền tảng:** Node.js 24 (`nodejs24.x`), TypeScript, AWS Lambda, API Gateway HTTP API, Lambda Function URLs, Amazon S3, RDS PostgreSQL, SQS (+ DLQ), SNS, EventBridge Scheduler, Lambda Layer, ElastiCache Redis  
+> **Trạng thái tổng thể:** **Đã hoàn thành triển khai & kiểm thử end-to-end trên AWS (`ap-southeast-2`, Account `963348789774`)** · Toàn bộ 6 bộ kiểm thử cục bộ (`test:local`, `test:phase2`–`test:phase6`) và các kịch bản kiểm thử thực tế trên AWS đều đạt yêu cầu.
 
 > **Quy ước đơn vị & ký hiệu số trong báo cáo:**  
 > * **MB (Megabyte, hệ thập phân):** $1\text{ MB} = 1{,}000{,}000\text{ bytes}$.  
@@ -12,23 +12,28 @@
 
 ---
 
-## 1. Tổng quan Dự án (Project Overview)
+## 1. Tổng quan Hệ thống & Lộ trình Triển khai
 
-### 1.1. Mục tiêu và Phạm vi
-Dự án xây dựng một hệ thống xử lý file Excel (`.xlsx`) tiến hóa theo từng phase trên AWS Serverless. Mỗi phase bổ sung một nhóm AWS services nhằm giải quyết một vấn đề kỹ thuật cụ thể phát sinh từ thực nghiệm ở phase trước, thay vì gộp nhiều dịch vụ một cách hình thức:
+### 1.1. Bài toán và Kiến trúc Hệ thống Hoàn chỉnh
+`lambda-file-processing-api` là hệ thống xử lý file Excel (`.xlsx`) trên kiến trúc AWS Serverless. Hệ thống được phát triển qua 6 giai đoạn thực nghiệm nhằm trả lời từng bài toán kiến trúc cụ thể, và hiện đã hoàn thiện thành một pipeline thống nhất gồm các luồng phối hợp chặt chẽ:
 
-| Phase | Trạng thái | Thành phần chính | Câu hỏi kỹ thuật trọng tâm |
-| :---: | :---: | :--- | :--- |
-| **Phase 1** | **Tested successfully (AWS)** | API Gateway HTTP API, AWS Lambda, Function URLs | Giới hạn thực tế của Lambda khi xử lý file nhị phân trong RAM (không dùng S3/DB) là gì? |
-| **Phase 2** | **Not yet tested (Planned)** | Amazon S3, S3 Event Notifications, RDS PostgreSQL | Làm thế nào vượt giới hạn payload ~4.50 MiB, xử lý bất đồng bộ theo event và lưu dữ liệu có cấu trúc với ACID? |
-| **Phase 3** | **Not yet tested (Planned)** | Amazon SQS, Dead-Letter Queue (DLQ) | Làm thế nào tách tiếp nhận request khỏi xử lý, kiểm soát retry theo Visibility Timeout và cô lập lỗi vào DLQ? |
-| **Phase 4** | **Not yet tested (Planned)** | Amazon SNS → SQS Fan-out, Outbox pattern | Khi nhiều consumer độc lập cần nhận cùng một sự kiện, fan-out và message filtering hoạt động thế nào? |
-| **Phase 5** | **Not yet tested (Planned)** | EventBridge Scheduler | Làm thế nào tự động hóa dọn dẹp, phát hiện stuck jobs và phục hồi outbox định kỳ? |
-| **Phase 6** | **Not yet tested (Planned)** | Lambda Layer, Container Cache, ElastiCache (optional) | Code reuse (Layer), in-memory per-instance cache và shared network cache khác nhau ra sao về scope, lifetime và chi phí? |
+1. **Khảo sát giới hạn đồng bộ & streaming (Baseline):** Đo lường ngưỡng payload thực tế (~4.50 MiB raw qua API Gateway/Lambda do Base64 inflation), tương quan CPU theo RAM (128 → 1,024 MB) và khả năng truyền dòng phản hồi tới 190 MiB qua Function URL `RESPONSE_STREAM`.
+2. **Upload trực tiếp & Xử lý bất đồng bộ:** Client lấy S3 Presigned PUT URL (`POST /upload-to-s3`), upload thẳng file lên S3 (`input/`), kích hoạt `s3-processor` đọc và lưu dữ liệu có cấu trúc vào RDS PostgreSQL trong ACID transaction, đồng thời xuất file kết quả sang `processed/`.
+3. **Truy vấn nhanh & Cache đa tầng:** `GET /file/{id}` đọc metadata qua **L1 Container Cache** → **L2 ElastiCache Redis** → **PostgreSQL** (tự fallback về DB khi Redis lỗi); `GET /file/{id}/rows` phân trang trực tiếp từ PostgreSQL.
+4. **Xử lý lại job lỗi (Reprocessing):** `POST /process-job` đẩy các job `failed`/`timeout` vào hàng đợi SQS kèm DLQ để `job-consumer` thử lại có kiểm soát và cô lập lỗi không thể phục hồi.
+5. **Phân phối sự kiện (Event Fan-out):** Transactional Outbox kết hợp SNS Topic + Filter Policy phân phối sự kiện `FILE_PROCESSED` và `FILE_FAILED` tới `audit-consumer` và `summary-consumer` độc lập.
+6. **Bảo trì tự động & Tái sử dụng mã nguồn:** EventBridge Scheduler chạy định kỳ dọn `audit_logs`, timeout job treo và retry outbox; Lambda Layer chia sẻ thư viện `pg` và utilities dùng chung cho 8 VPC Lambdas.
 
-### 1.2. Kiến trúc Tổng thể Tiến hóa
-* **Hiện trạng đã triển khai và kiểm thử (Phase 1):** Client gửi request qua **API Gateway HTTP API (v2)** hoặc **Lambda Function URLs** (`BUFFERED` / `RESPONSE_STREAM`) tới 5 Lambda functions chuyên biệt (`health`, `info`, `upload-excel`, `generate-excel`, `generate-excel-stream`), xử lý hoàn toàn trong bộ nhớ.
-* **Hướng mở rộng theo kế hoạch (Phase 2–6):** Tích hợp **S3 Presigned URL** + **S3 Event** + **RDS PostgreSQL** (Phase 2), bổ sung **SQS + DLQ** cho reprocessing (Phase 3), **SNS → SQS Fan-out** qua bảng Outbox (Phase 4), **EventBridge Scheduler** cho bảo trì và phát hiện stuck jobs (Phase 5), và **Lambda Layer + Caching** (Phase 6). Chi tiết kiến trúc mục tiêu được quản lý trong kế hoạch triển khai nội bộ.
+### 1.2. Bảng Tổng hợp Lịch sử Triển khai & Phạm vi Xác minh
+
+| Giai đoạn | Thành phần chính | Trạng thái trên AWS (`ap-southeast-2`) | Phạm vi kiểm chứng bổ sung (Local Suite) |
+| :---: | :--- | :--- | :--- |
+| **Phase 1** | API Gateway HTTP API, Lambda, Function URLs | **Deployed & Verified** (21/21 PASS + Benchmark A–D; bước đối chiếu Lambda Log ở TEST C `[INCONCLUSIVE]`) | `test:local` (4/4 PASS) |
+| **Phase 2** | S3 Presigned URL, S3 Event, RDS PostgreSQL | **Deployed & Verified** (Schema 7 bảng + luồng chuẩn 1,000 rows PASS) | `test:phase2` (8/8 PASS — concurrent duplicate event, rollback, loop guard) |
+| **Phase 3** | SQS (`jobs`), DLQ (`jobs-dlq`), VPC Endpoint | **Deployed & Verified** (`POST /process-job`, terminal error ack, `DLQ = 0`) | `test:phase3` (5/5 PASS — transient retry 3 lần vào DLQ, redrive, stale 180s) |
+| **Phase 4** | Transactional Outbox, SNS Fan-out, Audit & Summary Consumers | **Deployed & Verified** (`notificationStatus = "published"` qua SNS VPC Endpoint) | `test:phase4` (5/5 PASS — filter policy `FILE_FAILED`, dedup, failure isolation) |
+| **Phase 5** | EventBridge Scheduler (`daily`, `recovery`), `maintenance` Lambda | **Deployed & Verified** (2 Schedules `ENABLED`, manual invoke `mode=all` trên RDS thật) | `test:phase5` (4/4 PASS — xóa log > 30d, timeout job > 1h, fenced lease retry) |
+| **Phase 6** | Lambda Layer (`common-layer:1`), L1 Container Cache, L2 ElastiCache Redis | **Deployed & Verified** (8 Lambdas gắn Layer; đo live DB `779 ms` → L2 `1–2 ms` → L1 `0–1 ms`) | `test:phase6` (6/6 PASS + L2 Redis test — TTL 30s expiry, LRU, fallback, Layer v1→v2) |
 
 ---
 
@@ -457,26 +462,57 @@ Qua 6 giai đoạn thực hiện từ dựng hạ tầng đến đo hiệu năng
 
 ---
 
-## 3. Phase 2 — S3 Event và PostgreSQL
+## 3. Luồng Upload S3 & Lưu trữ PostgreSQL (Phase 2)
 
-> **Trạng thái:** **Deployed to AWS & Tested (Normal flow verified on AWS; Local test suite 8/8 PASS)** · Một số kịch bản biên trên AWS (concurrent duplicate invoke, xác minh CloudWatch `Invocations=0` cho `processed/loop-test/`) mới kiểm chứng qua local simulator, chưa đối chiếu metric trên AWS.
+> **Trạng thái:** **Deployed to AWS & Verified (Normal flow verified on AWS; Local test suite 8/8 PASS)** · Các kịch bản biên như concurrent duplicate S3 invoke và đối chiếu CloudWatch `Invocations = 0` trên `processed/loop-test/` được kiểm chứng qua local simulator, chưa kích hoạt/đối chiếu trực tiếp trên AWS.
 
-### 3.1. Mục tiêu và Kiến trúc
-Phase 1 đã chứng minh upload đồng bộ qua API Gateway / Lambda `BUFFERED` bị giới hạn ở **~4.50 MiB raw** do Base64 inflation (+33.3%) làm vượt trần 6 MiB (`6,291,456 bytes`). Phase 2 giải quyết giới hạn này bằng kiến trúc **Presigned URL + Event-driven S3 + RDS PostgreSQL**:
+### 3.1. Mục đích và Vấn đề Giải quyết
+Thực nghiệm ở Phase 1 cho thấy việc gửi file nhị phân trực tiếp qua API Gateway / Lambda `BUFFERED` bị giới hạn ở **~4.50 MiB raw** do Base64 inflation (+33.3%) làm payload vượt trần 6 MiB của Lambda. Đồng thời, kiến trúc không có nơi lưu trữ bền vững cho file gốc, file kết quả và dữ liệu đã bóc tách.
 
-* **`POST /upload-to-s3` (`src/handlers/uploadToS3.ts`):** Tạo bản ghi `file_jobs` (`status='pending'`) trong PostgreSQL và trả về S3 Presigned PUT URL (`input/{fileId}/original.xlsx`, TTL 300s) để client upload trực tiếp lên S3.
-* **`lambda-file-api-s3-processor` (`src/handlers/s3Processor.ts` + `src/lib/excelProcessor.ts`):** Nhận S3 `ObjectCreated` event (filter `prefix: input/`, `suffix: .xlsx`), thực hiện atomic claim, tải file, parse toàn bộ rows (`parseAllExcelRows`), lưu `file_records` trong transaction (`PoolClient`), upload kết quả lên `processed/{fileId}/result.xlsx`, và cập nhật `file_jobs.status = 'processed'`.
-* **`GET /file/{id}` & `GET /file/{id}/rows` (`src/handlers/fileQuery.ts`):** Truy vấn trạng thái job và dữ liệu phân trang (`limit`/`offset`).
-* **Database Schema (`sql/schema.sql`):** Tạo 7 bảng (`file_jobs`, `file_records`, `processing_jobs`, `outbox`, `audit_logs`, `daily_summaries`, `consumer_processed_events`) và các partial/lookup indexes.
+Thành phần này giải quyết bài toán trên bằng cách tách luồng truyền file nặng ra khỏi API Gateway: client upload trực tiếp file Excel lên **Amazon S3**, hệ thống tự động kích hoạt xử lý bất đồng bộ, lưu toàn bộ các dòng dữ liệu vào **Amazon RDS for PostgreSQL** theo chuẩn ACID và cung cấp API để client tra cứu trạng thái lẫn dữ liệu phân trang.
 
-### 3.2. Cơ chế Idempotency, Transaction và Chống vòng lặp
-1. **Atomic Claim:** `UPDATE file_jobs SET status='processing', started_at=NOW() WHERE file_id=$1 AND status='pending' RETURNING file_id` đảm bảo khi S3 gửi trùng event đồng thời, chỉ 1 invocation claim thành công; invocation còn lại nhận `0 rows` và thoát sớm.
-2. **PostgreSQL Transaction (`src/lib/db.ts` – `withTransaction`):** Mượn một `PoolClient` cố định (`pool.connect()`), chạy `BEGIN` → batch `INSERT INTO file_records ... ON CONFLICT (file_id, row_index) DO NOTHING` → `UPDATE file_jobs SET status='uploading'` → `COMMIT` (hoặc `ROLLBACK` khi lỗi) và `client.release()` trong `finally`.
-3. **Phân loại lỗi:** Lỗi terminal (`NoSuchKey`, file không có chữ ký ZIP/PK hoặc malformed) chuyển `status='failed'` và return cleanly (tránh retry vô ích); lỗi transient reset `status='pending'` và throw để Lambda async retry.
-4. **Chống vòng lặp vô hạn:** S3 Event Notification chỉ kích hoạt trên `prefix: input/`, `suffix: .xlsx`; handler đồng thời kiểm tra lại prefix/suffix ở code trước khi xử lý (`processed/` bị bỏ qua).
+### 3.2. Luồng Hoạt động
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as API Gateway / upload-to-s3
+    participant S3 as Amazon S3
+    participant Proc as Lambda: s3-processor
+    participant DB as RDS PostgreSQL
 
-### 3.3. Kết quả Kiểm thử Cục bộ (`npm run test:phase2`)
-Kiểm thử trên mã biên dịch `dist/` kết hợp in-memory transactional PostgreSQL & S3 simulator (chưa kết nối AWS/RDS thật):
+    C->>API: POST /upload-to-s3
+    API->>DB: Tạo job (status = pending)
+    API-->>C: Trả về fileId + Presigned PUT URL (300s)
+    C->>S3: PUT file trực tiếp vào input/{fileId}/original.xlsx
+    S3->>Proc: Event ObjectCreated (prefix input/, suffix .xlsx)
+    Proc->>DB: Atomic claim (pending -> processing)
+    Proc->>S3: Tải file gốc & parse Excel
+    Proc->>DB: Transaction: INSERT file_records + UPDATE uploading
+    Proc->>S3: Upload file kết quả lên processed/{fileId}/result.xlsx
+    Proc->>DB: UPDATE status = processed
+```
+
+1. **Xin quyền upload:** Khi client muốn xử lý một file Excel, client gọi API khởi tạo job. Hệ thống tạo một bản ghi theo dõi trong cơ sở dữ liệu với trạng thái chờ (`pending`) và cấp một đường dẫn upload tạm thời (Presigned URL) trỏ thẳng vào thư mục đầu vào trên S3.
+2. **Upload trực tiếp & kích hoạt xử lý:** Client đẩy file thẳng lên S3 qua đường dẫn đó mà không đi qua API Gateway hay Lambda. Ngay khi file xuất hiện trong thư mục đầu vào (`input/`), S3 tự động phát sự kiện kích hoạt một hàm xử lý nền.
+3. **Xử lý & lưu trữ nhất quán:** Hàm xử lý nền chiếm quyền xử lý duy nhất cho job, đọc file từ S3, phân tích toàn bộ các dòng Excel và ghi hàng loạt vào bảng dữ liệu trong một transaction duy nhất. Sau khi tạo file kết quả ở thư mục đầu ra (`processed/`), trạng thái job được đánh dấu hoàn tất (`processed`).
+4. **Tra cứu kết quả:** Client dùng `fileId` để kiểm tra tiến độ xử lý hoặc lấy dữ liệu các dòng theo từng trang.
+
+### 3.3. Chi tiết Triển khai Kỹ thuật
+* **Entry points & Handlers:**
+  * `POST /upload-to-s3` (`src/handlers/uploadToS3.ts`, 128 MB, 30s, VPC): Tạo bản ghi `file_jobs` (`status='pending'`) và sinh S3 Presigned PUT URL (`input/{fileId}/original.xlsx`, TTL 300s).
+  * `lambda-file-api-s3-processor` (`src/handlers/s3Processor.ts` + `src/lib/excelProcessor.ts`, 512 MB, 120s, VPC): Nhận sự kiện `s3:ObjectCreated:*` (filter `prefix: input/`, `suffix: .xlsx`).
+  * `GET /file/{id}` & `GET /file/{id}/rows` (`src/handlers/fileQuery.ts`, 256 MB, 30s, VPC): Truy vấn trạng thái job và dữ liệu phân trang (`limit`/`offset`).
+* **Database Schema (`sql/schema.sql`):** Khởi tạo 7 bảng (`file_jobs`, `file_records`, `processing_jobs`, `outbox`, `audit_logs`, `daily_summaries`, `consumer_processed_events`) kèm các partial/lookup indexes.
+* **Cơ chế Idempotency, Transaction và Chống vòng lặp:**
+  1. **Atomic Claim:** Lệnh `UPDATE file_jobs SET status='processing', started_at=NOW() WHERE file_id=$1 AND status='pending' RETURNING file_id` đảm bảo khi S3 gửi trùng event đồng thời, chỉ 1 invocation claim thành công; invocation còn lại nhận `0 rows` và thoát sớm.
+  2. **PostgreSQL Transaction (`src/lib/db.ts` – `withTransaction`):** Mượn cố định một `PoolClient` (`pool.connect()`), thực thi `BEGIN` → batch `INSERT INTO file_records ... ON CONFLICT (file_id, row_index) DO NOTHING` → `UPDATE file_jobs SET status='uploading'` → `COMMIT` (hoặc `ROLLBACK` khi lỗi) và `client.release()` trong `finally`.
+  3. **Phân loại lỗi:** Lỗi terminal (`NoSuchKey`, file thiếu chữ ký ZIP/PK hoặc malformed) chuyển `status='failed'` và return cleanly (tránh retry vô ích); lỗi transient reset `status='pending'` và throw để Lambda async retry.
+  4. **Chống vòng lặp vô hạn:** S3 Event Notification chỉ kích hoạt trên `prefix: input/`, `suffix: .xlsx`; handler đồng thời kiểm tra lại prefix/suffix ở code trước khi xử lý (`processed/` bị bỏ qua).
+
+### 3.4. Kết quả Triển khai và Kiểm thử Thực tế
+
+#### Kiểm thử Cục bộ (`npm run test:phase2` — 8/8 PASS)
+Kiểm thử trên mã biên dịch `dist/` kết hợp in-memory transactional PostgreSQL & S3 simulator:
 
 | Kịch bản kiểm thử | Kết quả | Chi tiết xác minh |
 | :--- | :---: | :--- |
@@ -488,31 +524,59 @@ Kiểm thử trên mã biên dịch `dist/` kết hợp in-memory transactional 
 | **6. Infinite loop guard (`processed/` & `.txt`)** | **PASS** | Bỏ qua hoàn toàn, không tạo job hay xử lý |
 | **7. Query API (`GET /file/:id`, `/rows`, `404`, `400`)** | **PASS** | Trả đúng metadata, phân trang `limit=10&offset=5`, `404` khi không tồn tại, `400` khi UUID sai |
 
-### 3.4. Kết quả Triển khai & Kiểm thử Thực tế trên AWS (`ap-southeast-2`, Account `963348789774`)
-
+#### Triển khai & Kiểm thử trên AWS (`ap-southeast-2`, Account `963348789774`)
 * **Hạ tầng đã triển khai (`infra/10-s3-rds.sh`, `11-db-schema.sh`, `12-s3-processor.sh`):**
-  * **S3 Bucket:** `lambda-file-api-data-963348789774` (S3 Event Notification `s3:ObjectCreated:*` với filter `prefix: input/`, `suffix: .xlsx`).
-  * **VPC & Security Groups:** `vpc-00c2860082f941555`, `SG_LAMBDA=sg-066d3bf704547d093`, `SG_RDS=sg-0d0fa4a581252ed88`, S3 Gateway Endpoint, Secrets Manager Interface Endpoint (`subnet-0310fa3048f370809`).
+  * **S3 Bucket:** `lambda-file-api-data-963348789774` (Event Notification `s3:ObjectCreated:*`, filter `prefix: input/`, `suffix: .xlsx`).
+  * **VPC & Networking:** `vpc-00c2860082f941555`, `SG_LAMBDA=sg-066d3bf704547d093`, `SG_RDS=sg-0d0fa4a581252ed88`, S3 Gateway Endpoint, Secrets Manager Interface Endpoint (`subnet-0310fa3048f370809`).
   * **RDS PostgreSQL & Secrets Manager:** `lambda-file-api-db` (`db.t3.micro`, private, 3-AZ DB Subnet Group `lambda-file-api-db-subnet-group`), secret `lambda-file-api/db-credentials`. Schema `sql/schema.sql` (7 bảng) được áp dụng thành công qua one-shot VPC Lambda `lambda-file-api-db-init` (`{"ok":true,"sqlLength":4154}`).
-  * **Lambda Functions (VPC) & API GW Routes:** `upload-to-s3` (128 MB, 30s), `s3-processor` (512 MB, 120s), `file-query` (256 MB, 30s) gắn vào API `re09mfu3ui`.
-* **Kết quả chạy `infra/13-s3-test.sh` trên AWS:**
+  * **Lambda & API GW:** `upload-to-s3`, `s3-processor`, `file-query` gắn vào API `re09mfu3ui`.
+* **Kết quả kiểm thử trên AWS (`infra/13-s3-test.sh`):**
   * **Normal Flow (`medium-1000rows.xlsx`):** `POST /upload-to-s3` tạo `fileId = 52420ee1-e837-4bfb-983a-4381025dccda` → PUT qua presigned URL → sau 15s, `GET /file/{id}` trả `status: "processed"`, `rowCount: 1000`, `processedKey: "processed/52420ee1-e837-4bfb-983a-4381025dccda/result.xlsx"`; `GET /file/{id}/rows?limit=5&offset=0` trả `returnedCount: 5`, `total: 1000`.
-  * **Infinite Loop Guard:** Đã upload `processed/loop-test/result.xlsx` lên S3; bước đối chiếu CloudWatch `Invocations = 0` trên AWS chưa thực hiện trực tiếp.
+
+### 3.5. Nhận xét Kỹ thuật và Giới hạn Phạm vi
+* **Kiến trúc lưu trữ tách biệt:** S3 chịu trách nhiệm lưu file gốc (`input/`) và file đã xử lý (`processed/`); RDS PostgreSQL lưu metadata và dữ liệu từng dòng có cấu trúc.
+* **Phạm vi chưa kiểm chứng trực tiếp trên AWS:** Kịch bản upload file `processed/loop-test/result.xlsx` đã chạy trên S3, nhưng bước đối chiếu CloudWatch metric `Invocations = 0` và bài test concurrent duplicate S3 invoke mới được xác minh ở local simulator (`test:phase2`).
 
 ---
 
-## 4. Phase 3 — SQS và Dead-Letter Queue
+## 4. Luồng Xử lý lại Job Lỗi với SQS & DLQ (Phase 3)
 
-> **Trạng thái:** **Deployed to AWS & Tested (Producer/Consumer, SQS VPC Endpoint, terminal error ack & DLQ=0 verified on AWS; Local test suite 5/5 PASS)** · Kịch bản transient retry 3 lần vào DLQ và `180s` stale-claim recovery mới kiểm chứng qua local test suite, chưa kích hoạt lỗi transient thật trên AWS.
+> **Trạng thái:** **Deployed to AWS & Verified (Producer/Consumer, SQS VPC Endpoint, terminal error ack & `DLQ = 0` verified on AWS; Local test suite 5/5 PASS)** · Kịch bản transient retry 3 lần đẩy vào DLQ và stale-claim recovery `180s` được kiểm chứng qua local test suite, chưa tạo lỗi transient nhân tạo trên AWS.
 
-### 4.1. Mục tiêu và Kiến trúc
-Phase 2 xử lý file tự động ngay khi upload lên S3, nhưng chưa có cơ chế để client chủ động yêu cầu xử lý lại (reprocess) các job `failed` hoặc `timeout`. Phase 3 bổ sung hàng đợi bất đồng bộ **Amazon SQS + DLQ**, tái sử dụng toàn bộ pipeline `processExcelFile` (`src/lib/excelProcessor.ts`):
+### 4.1. Mục đích và Vấn đề Giải quyết
+S3 Event chỉ kích hoạt xử lý tự động đúng một lần khi file được upload lên S3. Nếu một file bị lỗi (`failed`) hoặc quá thời gian xử lý (`timeout`), hệ thống cần một cơ chế để client chủ động yêu cầu chạy lại mà không cần upload lại file, đồng thời tách bước tiếp nhận request khỏi bước xử lý nặng và cô lập các lỗi không thể tự phục hồi.
 
-* **`POST /process-job` (`src/handlers/jobProducer.ts`):** Chuyển đổi nguyên tử `file_jobs.status IN ('failed', 'timeout') → 'pending'` (trả `404` nếu không tồn tại, `409 Conflict` cho `pending`/`processing`/`uploading`/`processed`), phát message `{ jobId, fileId, s3Key, enqueuedAt, requestedBy }` vào SQS (`202 Accepted`), và thực hiện compensating rollback về `'failed'` (`503`) nếu `SendMessage` lỗi.
-* **`lambda-file-api-job-consumer` (`src/handlers/jobConsumer.ts`):** Nhận message qua SQS Event Source Mapping (`BatchSize=1`, `Timeout=150s`, `VisibilityTimeout=900s = 6× Lambda timeout`), sử dụng bảng `processing_jobs` (stale recovery `180s`) để phân biệt duplicate message (`status='completed'` → acknowledge an toàn) với message lỗi cần retry (`status='failed'` → cho phép tăng `attempts`), sau đó claim `file_jobs` và gọi `processExcelFile({ mode: 'sqs', alreadyClaimed: true, throwOnTerminalError: true })`.
-* **DLQ & Phân loại lỗi:** Lỗi terminal (`NoSuchKey`, file hỏng) được ghi nhận `'failed'` và acknowledge ngay (không đẩy vào DLQ vô ích); lỗi transient (`S3 503`, lỗi mạng/DB) throw error để SQS retry tối đa `maxReceiveCount = 3` trước khi chuyển sang `lambda-file-api-jobs-dlq` (retention 7 ngày).
+> **Lưu ý kiến trúc:** SQS được dùng cho **reprocessing theo yêu cầu** (`POST /process-job`), không thay thế luồng kích hoạt tự động của S3 Event. Cả hai luồng đều dùng chung logic xử lý Excel cốt lõi.
 
-### 4.2. Kết quả Kiểm thử Cục bộ (`npm run test:phase3`)
+### 4.2. Luồng Hoạt động
+```mermaid
+flowchart LR
+    C["Client"] -->|"POST /process-job"| Prod["Lambda: job-producer"]
+    Prod -->|"1. Check failed/timeout -> pending"| DB[("RDS PostgreSQL")]
+    Prod -->|"2. Enqueue job + trả 202"| SQS["SQS: lambda-file-api-jobs"]
+    SQS -->|"BatchSize = 1"| Cons["Lambda: job-consumer"]
+    Cons -->|"Đọc & ghi result"| S3["Amazon S3"]
+    Cons -->|"Dùng chung processExcelFile"| DB
+    SQS -->|"Lỗi transient >= 3 lần"| DLQ["SQS: jobs-dlq"]
+```
+
+1. **Tiếp nhận yêu cầu chạy lại:** Khi một file trước đó bị `failed` hoặc `timeout` cần xử lý lại, client gửi yêu cầu kèm `fileId`. Hệ thống kiểm tra xem file có đủ điều kiện chạy lại không; nếu hợp lệ, hệ thống chuyển trạng thái về `pending`, đưa một thông điệp job vào hàng đợi SQS và phản hồi `202 Accepted` ngay lập tức.
+2. **Consumer xử lý bất đồng bộ:** Một Lambda consumer riêng biệt nhận từng message từ hàng đợi SQS, kiểm tra bảng theo dõi job để tránh xử lý trùng và tái sử dụng logic phân tích Excel chung để xử lý lại file từ S3.
+3. **Kiểm soát retry & cô lập lỗi (DLQ):** Nếu lỗi là do file hỏng vĩnh viễn (không thể tự sửa khi chạy lại), consumer ghi nhận trạng thái lỗi và xác nhận hoàn tất message để không lãng phí tài nguyên retry. Nếu là lỗi tạm thời (mất kết nối DB/S3), consumer ném lỗi để SQS tự động thử lại tối đa 3 lần trước khi chuyển message sang Dead-Letter Queue (DLQ).
+
+### 4.3. Chi tiết Triển khai Kỹ thuật
+* **`POST /process-job` (`src/handlers/jobProducer.ts`, 128 MB, 30s, VPC):**
+  * Chuyển đổi nguyên tử `file_jobs.status IN ('failed', 'timeout') → 'pending'` (trả `404` nếu không tồn tại, `409 Conflict` nếu đang ở `pending`/`processing`/`uploading`/`processed`).
+  * Đẩy message JSON `{ jobId, fileId, s3Key, enqueuedAt, requestedBy }` vào SQS (`202 Accepted`). Nếu `sqs.send()` thất bại, thực hiện compensating rollback trạng thái về `'failed'` và trả `503`.
+* **`lambda-file-api-job-consumer` (`src/handlers/jobConsumer.ts`, 512 MB, 150s, VPC):**
+  * Gắn SQS Event Source Mapping với `BatchSize = 1`, `VisibilityTimeout = 900s` ($= 6\times$ Lambda timeout để tránh message hiện lại trong khi hàm đang chạy hoặc retry).
+  * Sử dụng bảng `processing_jobs` (kèm cơ chế **stale recovery `180s`** cho các claim bị kẹt) để phân biệt duplicate message (`status='completed'` → acknowledge an toàn) với message lỗi cần retry (`status='failed'` → cho phép tăng `attempts`).
+  * Claim `file_jobs` và gọi hàm dùng chung `processExcelFile({ mode: 'sqs', alreadyClaimed: true, throwOnTerminalError: true })` (`src/lib/excelProcessor.ts`).
+* **DLQ & Phân loại lỗi:** `maxReceiveCount = 3` trên `lambda-file-api-jobs` trỏ về `lambda-file-api-jobs-dlq` (retention 7 ngày). Lỗi terminal (`NoSuchKey`, file sai định dạng) cập nhật `failed` và return cleanly; lỗi transient throw error để SQS tăng receive count và retry.
+
+### 4.4. Kết quả Triển khai và Kiểm thử Thực tế
+
+#### Kiểm thử Cục bộ (`npm run test:phase3` — 5/5 PASS)
 
 | Kịch bản kiểm thử | Kết quả | Chi tiết xác minh |
 | :--- | :---: | :--- |
@@ -521,32 +585,62 @@ Phase 2 xử lý file tự động ngay khi upload lên S3, nhưng chưa có cơ
 | **3. Transient retry exhaustion (1..3 → DLQ) & Redrive** | **PASS** | 3 lần lỗi transient tăng `attempts=3` và throw để vào DLQ; sau khi redrive thành công, job chuyển `completed` / `processed` |
 | **4. Terminal error ack (Corrupted XLSX)** | **PASS** | Ghi nhận `processing_jobs='failed'` & `file_jobs='failed'`, return cleanly (không retry vào DLQ) |
 
-### 4.3. Kết quả Triển khai & Kiểm thử Thực tế trên AWS (`ap-southeast-2`, Account `963348789774`)
-
+#### Triển khai & Kiểm thử trên AWS (`ap-southeast-2`, Account `963348789774`)
 * **Hạ tầng đã triển khai (`infra/20-sqs.sh`, `21-sqs-lambdas.sh`):**
   * **SQS Queues:** `lambda-file-api-jobs` (`VisibilityTimeout=900s`, `maxReceiveCount=3`) và `lambda-file-api-jobs-dlq` (retention 7 ngày).
-  * **SQS Interface VPC Endpoint:** Tạo trong `vpc-00c2860082f941555` (`subnet-0310fa3048f370809`) cho phép `job-producer` trong VPC gọi `sqs:SendMessage`.
-  * **Lambda & API GW:** `lambda-file-api-job-producer` (128 MB, 30s, VPC) gắn route `POST /process-job` trên API `re09mfu3ui`; `lambda-file-api-job-consumer` (512 MB, 150s, VPC) gắn SQS Event Source Mapping (`BatchSize=1`).
+  * **SQS Interface VPC Endpoint:** Tạo trong `vpc-00c2860082f941555` (`subnet-0310fa3048f370809`) cho phép `job-producer` trong Private Subnet gọi `sqs:SendMessage`.
+  * **Lambda & API GW:** `lambda-file-api-job-producer` gắn route `POST /process-job` trên API `re09mfu3ui`; `lambda-file-api-job-consumer` gắn SQS Event Source Mapping.
 * **Kết quả kiểm thử trên AWS (`infra/22-sqs-test.sh`):**
-  * **Tạo job lỗi đầu vào (`f954db7e-0c6d-4086-b413-da38df110d3a`):** Upload payload không hợp lệ (`not-an-xlsx`) qua `POST /upload-to-s3` → `s3-processor` ghi nhận `status: "failed"`, `errorMessage: "Invalid Excel file: missing ZIP/OpenXML signature"`.
-  * **Reprocess qua `POST /process-job`:** Producer trả `202` với `jobId: "e64a5729-e2bd-4640-ad02-84e02b4e0b11"`, `status: "queued"`. Sau 15s, `job-consumer` xử lý xong, giữ nguyên `status: "failed"` (lỗi terminal không thể tự phục hồi) và acknowledge message thành công.
-  * **Duplicate SQS message & DLQ:** Đã gửi 2 message trùng `jobId: "26e57dc6-5a36-4ee3-a4e2-4f2d516fc5c6"` lên `lambda-file-api-jobs`; `ApproximateNumberOfMessages` trên `lambda-file-api-jobs-dlq` là `0` (xác nhận lỗi terminal không bị đẩy sang DLQ).
+  * **Tạo job lỗi đầu vào (`f954db7e-0c6d-4086-b413-da38df110d3a`):** Upload payload hỏng (`not-an-xlsx`) qua `POST /upload-to-s3` → `s3-processor` ghi nhận `status: "failed"`, `errorMessage: "Invalid Excel file: missing ZIP/OpenXML signature"`.
+  * **Reprocess qua `POST /process-job`:** Producer trả `202` với `jobId: "e64a5729-e2bd-4640-ad02-84e02b4e0b11"`, `status: "queued"`. Sau 15s, `job-consumer` xử lý xong, giữ nguyên `status: "failed"` (lỗi terminal) và acknowledge message thành công.
+  * **Duplicate SQS message & DLQ:** Gửi 2 message trùng `jobId: "26e57dc6-5a36-4ee3-a4e2-4f2d516fc5c6"` lên `lambda-file-api-jobs`; kiểm tra `ApproximateNumberOfMessages` trên `lambda-file-api-jobs-dlq` bằng `0` (xác nhận lỗi terminal không bị đẩy sang DLQ).
+
+### 4.5. Nhận xét Kỹ thuật và Giới hạn Phạm vi
+* **Tái sử dụng logic xử lý:** Cả `s3-processor` và `job-consumer` đều gọi chung `processExcelFile`, giúp tránh trùng lặp code parse và transaction PostgreSQL.
+* **Phạm vi chưa kiểm chứng trực tiếp trên AWS:** Kịch bản lỗi transient 3 lần liên tiếp để message tự rơi vào DLQ trên AWS và stale-claim recovery `180s` mới kiểm chứng qua bộ `test:phase3` cục bộ.
 
 ---
 
-## 5. Phase 4 — SNS Fan-out
+## 5. Luồng Phân phối Sự kiện qua Outbox & SNS Fan-out (Phase 4)
 
-> **Trạng thái:** **Deployed to AWS & Tested (SNS Topic, Filter Policies, SNS VPC Endpoint, Outbox `notificationStatus="published"` verified on AWS; Local test suite 5/5 PASS)** · Truy vấn trực tiếp bảng `audit_logs` / `daily_summaries` và kịch bản tắt `summary-consumer` bằng `reserved-concurrent-executions=0` mới kiểm chứng ở local test suite, chưa kiểm tra trực tiếp trên RDS/AWS.
+> **Trạng thái:** **Deployed to AWS & Verified (SNS Topic, Filter Policies, SNS VPC Endpoint, Outbox `notificationStatus="published"` verified on AWS; Local test suite 5/5 PASS)** · Việc truy vấn trực tiếp bảng `audit_logs` / `daily_summaries` trên RDS và kịch bản cô lập lỗi bằng `reserved-concurrent-executions=0` được kiểm chứng ở local test suite, chưa kiểm tra trực tiếp trên RDS/AWS.
 
-### 5.1. Mục tiêu và Kiến trúc
-Khi `SNS_TOPIC_ARN` được cấu hình trên `s3-processor` và `job-consumer`, hệ thống phát sự kiện `FILE_PROCESSED` hoặc `FILE_FAILED` qua **Transactional Outbox** (`src/lib/sns.ts`) tới **SNS Topic `lambda-file-api-file-processed`**, phân phối độc lập tới 2 SQS queues kèm **Filter Policy**:
+### 5.1. Mục đích và Vấn đề Giải quyết
+Sau khi một file xử lý xong (`processed` hoặc `failed`), nhiều thành phần khác trong hệ thống cần phản ứng lại sự kiện này — ví dụ: ghi nhật ký kiểm toán (`audit_logs`) và cập nhật thống kê tổng hợp theo ngày (`daily_summaries`). Nếu nhồi toàn bộ logic đó vào hàm xử lý Excel, hàm chính sẽ chậm đi, khó bảo trì và dễ lỗi dây chuyền khi một dịch vụ vệ tinh gặp sự cố.
 
-* **Subscription 1 (`lambda-file-api-audit-queue`):** Filter `{"status": ["processed", "failed"]}` → `lambda-file-api-audit-consumer` (`src/handlers/auditConsumer.ts`) ghi `audit_logs`.
-* **Subscription 2 (`lambda-file-api-summary-queue`):** Filter `{"status": ["processed"]}` → `lambda-file-api-summary-consumer` (`src/handlers/summaryConsumer.ts`) cập nhật `daily_summaries` (`processing_runs`, `total_rows`).
-* **Fenced Lease Outbox & Tách biệt trạng thái:** `outbox` được ghi trong cùng transaction với `file_jobs.status = 'processed'` (`notification_status = 'pending'`) hoặc `'failed'`. Lời gọi `sns.publish()` thực hiện ngoài DB transaction với `lease_token` fencing; nếu SNS lỗi, `file_jobs.status` vẫn giữ `'processed'` và `outbox` giữ `'pending'` để Phase 5 recovery retry mà không chạy lại Excel processing.
-* **Consumer Deduplication (`consumer_processed_events`):** Mỗi consumer chèn `(consumer_name, event_id)` (dùng `outbox.event_id` ổn định thay vì `SNS/SQS MessageId`) trong cùng transaction với `audit_logs` / `daily_summaries`, đảm bảo idempotent trước cả SQS duplicate lẫn Outbox retry.
+Hệ thống áp dụng mô hình **Transactional Outbox + SNS Fan-out**: phát sự kiện một lần và phân phối độc lập tới từng consumer qua các hàng đợi SQS riêng biệt.
 
-### 5.2. Kết quả Kiểm thử Cục bộ (`npm run test:phase4`)
+### 5.2. Luồng Hoạt động
+```mermaid
+flowchart LR
+    Proc["s3-processor / job-consumer"] -->|"Cùng transaction: file_jobs + outbox (pending)"| DB[("RDS PostgreSQL")]
+    Proc -->|"Sau COMMIT: Fenced lease publish"| SNS["SNS Topic: file-processed"]
+    SNS -->|"Filter: processed, failed"| QAudit["SQS: audit-queue"]
+    SNS -->|"Filter: processed"| QSum["SQS: summary-queue"]
+    QAudit --> CAudit["Lambda: audit-consumer"]
+    QSum --> CSum["Lambda: summary-consumer"]
+    CAudit -->|"INSERT audit_logs + dedup"| DB
+    CSum -->|"UPSERT daily_summaries + dedup"| DB
+```
+
+1. **Ghi Outbox an toàn trong Transaction:** Khi `s3-processor` hoặc `job-consumer` hoàn tất cập nhật trạng thái `file_jobs`, nó ghi kèm một bản ghi sự kiện (`FILE_PROCESSED` hoặc `FILE_FAILED`) vào bảng `outbox` trong cùng PostgreSQL transaction. Nhờ vậy, thay đổi trạng thái file và việc tạo sự kiện luôn thành công hoặc rollback cùng nhau.
+2. **Publish tách biệt tới SNS:** Sau khi database đã commit, hàm xử lý gửi sự kiện lên SNS Topic. Lưu ý rằng `outbox.status = 'published'` nghĩa là **SNS đã tiếp nhận sự kiện**, không đồng nghĩa tất cả consumer đã xử lý xong. Nếu SNS gặp lỗi tạm thời, trạng thái `processed` của file vẫn giữ nguyên, còn bản ghi `outbox` vẫn ở `pending` để luồng bảo trì gửi lại sau mà không phải parse lại Excel.
+3. **Phân phối có chọn lọc (Fan-out & Filtering):** SNS tự động lọc và đẩy sự kiện sang hai SQS queue độc lập: `audit-queue` nhận cả sự kiện thành công lẫn thất bại, còn `summary-queue` chỉ nhận sự kiện thành công.
+4. **Consumer xử lý & chống trùng lặp:** Hai Lambda consumer độc lập đọc message từ queue tương ứng để ghi bảng `audit_logs` và `daily_summaries`. Mỗi consumer đều lưu khóa chống trùng lặp vào database để đảm bảo dù nhận cùng một sự kiện nhiều lần, dữ liệu thống kê và nhật ký vẫn chính xác tuyệt đối.
+
+### 5.3. Chi tiết Triển khai Kỹ thuật
+* **Transactional Outbox (`src/lib/sns.ts`):**
+  * Kích hoạt khi biến môi trường `SNS_TOPIC_ARN` được cấu hình trên `s3-processor` và `job-consumer`.
+  * `outbox` được chèn với `notification_status = 'pending'`. Lời gọi `sns.publish()` thực hiện ngoài DB transaction với `lease_token` fencing (`MessageAttributes: { eventType, status }`).
+* **SNS Topic & Subscriptions (`infra/30-sns.sh`, `31-sns-lambdas.sh`):**
+  * **Topic:** `arn:aws:sns:ap-southeast-2:963348789774:lambda-file-api-file-processed`.
+  * **Subscription 1 (`lambda-file-api-audit-queue` + `audit-dlq`):** Filter Policy `{"status": ["processed", "failed"]}` → `lambda-file-api-audit-consumer` (`src/handlers/auditConsumer.ts`, 128 MB, 30s, VPC) ghi `audit_logs`.
+  * **Subscription 2 (`lambda-file-api-summary-queue` + `summary-dlq`):** Filter Policy `{"status": ["processed"]}` → `lambda-file-api-summary-consumer` (`src/handlers/summaryConsumer.ts`, 128 MB, 30s, VPC) `UPSERT` bảng `daily_summaries` (`processing_runs`, `total_rows`).
+* **Consumer Deduplication (`consumer_processed_events`):** Mỗi consumer chèn `(consumer_name, event_id)` — dùng `outbox.event_id` ổn định thay vì `SNS/SQS MessageId` — trong cùng transaction với thao tác ghi `audit_logs` hoặc `daily_summaries`. Nhờ đó hệ thống idempotent trước cả SQS duplicate lẫn Outbox retry.
+
+### 5.4. Kết quả Triển khai và Kiểm thử Thực tế
+
+#### Kiểm thử Cục bộ (`npm run test:phase4` — 5/5 PASS)
 
 | Kịch bản kiểm thử | Kết quả | Chi tiết xác minh |
 | :--- | :---: | :--- |
@@ -556,35 +650,45 @@ Khi `SNS_TOPIC_ARN` được cấu hình trên `s3-processor` và `job-consumer`
 | **4. SNS Filter Policy (`FILE_FAILED`)** | **PASS** | Chỉ `audit-queue` nhận `FILE_FAILED`; `summary-queue` không nhận (`daily_summaries` không đổi) |
 | **5. Failure isolation** | **PASS** | `summary-consumer` lỗi DB không ảnh hưởng `audit-consumer` |
 
-### 5.3. Kết quả Triển khai & Kiểm thử Thực tế trên AWS (`ap-southeast-2`, Account `963348789774`)
+#### Triển khai & Kiểm thử trên AWS (`ap-southeast-2`, Account `963348789774`)
+* **Hạ tầng đã triển khai:** SNS Topic, 2 cặp SQS Queue + DLQ kèm Filter Policies, **SNS Interface VPC Endpoint** trong `vpc-00c2860082f941555` (`subnet-0310fa3048f370809`), `audit-consumer` và `summary-consumer` (gắn SQS ESM), bật `SNS_TOPIC_ARN` trên `s3-processor` và `job-consumer`.
+* **Kết quả kiểm thử end-to-end (`infra/32-sns-test.sh`):**
+  * Upload `medium-1000rows.xlsx` với `fileId = 01b57c54-2d9e-4706-9875-41924b26cd92` → sau 15s, `GET /file/{id}` trả `status: "processed"`, `notificationStatus: "published"`, `rowCount: 1000`, `processedKey: "processed/01b57c54-2d9e-4706-9875-41924b26cd92/result.xlsx"`. Kết quả xác nhận Transactional Outbox và `sns.publish()` qua SNS VPC Endpoint hoạt động trên AWS.
 
-* **Hạ tầng đã triển khai (`infra/30-sns.sh`, `31-sns-lambdas.sh`):**
-  * **SNS Topic:** `arn:aws:sns:ap-southeast-2:963348789774:lambda-file-api-file-processed`.
-  * **Subscriptions & Filter Policies:**
-    * `lambda-file-api-audit-queue` (kèm `audit-dlq`): `{"status":["processed","failed"]}`.
-    * `lambda-file-api-summary-queue` (kèm `summary-dlq`): `{"status":["processed"]}`.
-  * **SNS Interface VPC Endpoint:** Tạo trong `vpc-00c2860082f941555` (`subnet-0310fa3048f370809`).
-  * **Fan-out Consumers & Publisher Config:** Deploy `lambda-file-api-audit-consumer` và `lambda-file-api-summary-consumer` (128 MB, 30s, VPC, SQS ESM); bật `SNS_TOPIC_ARN` cho `s3-processor` và `job-consumer`.
-* **Kết quả kiểm thử end-to-end trên AWS:**
-  * Upload `medium-1000rows.xlsx` cho `fileId = 01b57c54-2d9e-4706-9875-41924b26cd92` → sau 15s, `GET /file/{id}` trả `status: "processed"`, `notificationStatus: "published"`, `rowCount: 1000`, `processedKey: "processed/01b57c54-2d9e-4706-9875-41924b26cd92/result.xlsx"`, xác nhận Outbox và `sns.publish()` qua SNS VPC Endpoint hoạt động trên AWS.
-  * *Phạm vi chưa kiểm tra trực tiếp trên AWS:* Chưa truy vấn trực tiếp bảng `audit_logs` và `daily_summaries` trên RDS sau fan-out, và chưa chạy bài test `reserved-concurrent-executions=0` cho `summary-consumer`.
+### 5.5. Nhận xét Kỹ thuật và Giới hạn Phạm vi
+* **Tách biệt trách nhiệm:** SNS chỉ làm nhiệm vụ định tuyến/phát sự kiện tới các SQS queue; toàn bộ thao tác ghi `audit_logs` và `daily_summaries` được thực hiện bởi hai Lambda consumer độc lập.
+* **Phạm vi chưa kiểm chứng trực tiếp trên AWS:** Chưa truy vấn trực tiếp bảng `audit_logs` và `daily_summaries` trên RDS sau khi fan-out trên AWS, và chưa chạy thử nghiệm tắt `summary-consumer` (`reserved-concurrent-executions=0`) trên AWS (các kịch bản này đã pass trong `test:phase4` cục bộ).
 
 ---
 
-## 6. Phase 5 — EventBridge Scheduler
+## 6. Luồng Bảo trì Định kỳ & Phục hồi Outbox (Phase 5)
 
-> **Trạng thái:** **Deployed to AWS & Tested (2 Schedules `ENABLED`, manual invoke `mode=all` verified against live RDS; Local test suite 4/4 PASS)** · Kịch bản chèn bản ghi giả stuck job (`> 1h`) và pending outbox (`> 5m`) trực tiếp vào RDS thật chưa thực hiện (đã kiểm chứng qua local test suite).
+> **Trạng thái:** **Deployed to AWS & Verified (2 Schedules `ENABLED`, manual invoke `mode=all` verified against live RDS; Local test suite 4/4 PASS)** · Kịch bản chèn dữ liệu giả stuck job (`> 1h`) và pending outbox (`> 5m`) trực tiếp vào RDS thật chưa thực hiện (đã kiểm chứng qua local test suite).
 
-### 6.1. Mục tiêu và Kiến trúc
-Sử dụng **1 Lambda function** (`lambda-file-api-maintenance`, `src/handlers/maintenance.ts`, 256 MB, 300s, VPC) kết hợp **2 EventBridge Scheduler schedules** tách biệt theo tần suất:
+### 6.1. Mục đích và Vấn đề Giải quyết
+Trong hệ thống bất đồng bộ, có hai loại vấn đề vận hành phát sinh theo thời gian: (1) dữ liệu nhật ký (`audit_logs`) phình to dần cần được dọn dẹp định kỳ; và (2) một số job có thể bị treo vĩnh viễn do container crash giữa chừng, hoặc một số sự kiện `outbox` chưa kịp publish khi SNS gặp sự cố tạm thời.
 
-1. **`lambda-file-api-daily-maintenance` (`cron(0 1 * * ? *)`, Flexible Window 15 phút, `{"mode":"daily"}`):**
-   - `runCleanupAudit`: Xóa `audit_logs` cũ hơn 30 ngày theo từng batch an toàn (`LIMIT 1000`), sau đó ghi bản ghi `MAINTENANCE_RUN`.
-2. **`lambda-file-api-outbox-recovery` (`rate(5 minutes)`, Flexible Window OFF, `{"mode":"recovery"}`):**
-   - `runDetectStuck`: Trong một `PoolClient` transaction, chuyển các job ở `processing` hoặc `uploading` quá `1 giờ` sang `timeout`, hủy `outbox` `pending` cũ của chúng, và ghi `outbox` `FILE_FAILED` (dùng `dedup_key = file_failed:<fileId>:<started_epoch>`); sau đó gọi `bestEffortFencedPublish` ngoài transaction.
-   - `runOutboxRetry`: Claim tối đa 20 bản ghi `outbox` `pending` (`created_at > 5 phút`, `locked_at IS NULL` hoặc lease `> 10 phút`) bằng `FOR UPDATE SKIP LOCKED` + `lease_token`, `COMMIT` để giải phóng lock trước khi gọi SNS, và gọi `bestEffortFencedPublish` (giữ nguyên `event_id` gốc, ngưỡng `attempts >= 3` → `failed`).
+**EventBridge Scheduler** tự động kích hoạt các tác vụ bảo trì và phục hồi này theo lịch trình cố định mà không cần con người can thiệp. Thành phần này chỉ chạy bảo trì nền, không thay thế luồng upload hay xử lý chính.
 
-### 6.2. Kết quả Kiểm thử Cục bộ (`npm run test:phase5`)
+### 6.2. Luồng Hoạt động
+1. **Dọn dẹp định kỳ hằng ngày (`01:00 UTC`):** Hệ thống quét và xóa các dòng nhật ký kiểm toán cũ hơn 30 ngày theo từng lô nhỏ (batch) để tránh khóa bảng kéo dài, sau đó ghi nhận một bản ghi đánh dấu lần bảo trì đã chạy.
+2. **Phát hiện job treo & gửi lại Outbox (mỗi 5 phút):**
+   * Hệ thống kiểm tra các job đang kẹt ở trạng thái đang xử lý (`processing` hoặc `uploading`) quá 1 giờ, chuyển chúng sang `timeout` để client có thể yêu cầu chạy lại qua SQS, đồng thời phát sự kiện `FILE_FAILED` vào bảng `outbox`.
+   * Hệ thống quét các bản ghi `outbox` vẫn còn ở trạng thái `pending` quá 5 phút, dùng cơ chế khóa hợp tác (`lease_token`) để gửi lại lên SNS với `event_id` gốc (giúp các consumer vẫn chống trùng lặp an toàn). Nếu quá 3 lần thử vẫn thất bại, bản ghi outbox được đánh dấu `failed`.
+
+### 6.3. Chi tiết Triển khai Kỹ thuật
+* **Lambda Maintenance (`src/handlers/maintenance.ts`, `lambda-file-api-maintenance`, 256 MB, 300s, VPC):**
+  * **`runCleanupAudit` (`mode: "daily"`):** Xóa `audit_logs` cũ hơn 30 ngày theo từng batch an toàn (`LIMIT 1000`), sau đó ghi bản ghi `MAINTENANCE_RUN`.
+  * **`runDetectStuck` (`mode: "recovery"`):** Trong một `PoolClient` transaction, chuyển các job ở `processing` hoặc `uploading` quá `1 giờ` sang `timeout`, hủy `outbox` `pending` cũ của chúng, và ghi `outbox` `FILE_FAILED` (dùng `dedup_key = file_failed:<fileId>:<started_epoch>`); sau đó gọi `bestEffortFencedPublish` ngoài transaction.
+  * **`runOutboxRetry` (`mode: "recovery"`):** Claim tối đa 20 bản ghi `outbox` `pending` (`created_at > 5 phút`, `locked_at IS NULL` hoặc lease hết hạn `> 10 phút`) bằng `FOR UPDATE SKIP LOCKED` + `lease_token`, `COMMIT` để giải phóng lock trước khi gọi SNS, và gọi `bestEffortFencedPublish` (giữ nguyên `event_id` gốc, ngưỡng `attempts >= 3` → `failed`).
+* **EventBridge Scheduler (`infra/40-scheduler.sh`):**
+  * **IAM Role:** `lambda-file-api-scheduler-role` (`scheduler.amazonaws.com` trust, quyền `lambda:InvokeFunction`).
+  * `lambda-file-api-daily-maintenance`: `cron(0 1 * * ? *)` (UTC), Flexible Window 15 phút, payload `{"mode":"daily"}`, `State: ENABLED`.
+  * `lambda-file-api-outbox-recovery`: `rate(5 minutes)` (UTC), Flexible Window OFF, payload `{"mode":"recovery"}`, `State: ENABLED`.
+
+### 6.4. Kết quả Triển khai và Kiểm thử Thực tế
+
+#### Kiểm thử Cục bộ (`npm run test:phase5` — 4/4 PASS)
 
 | Kịch bản kiểm thử | Kết quả | Chi tiết xác minh |
 | :--- | :---: | :--- |
@@ -593,36 +697,58 @@ Sử dụng **1 Lambda function** (`lambda-file-api-maintenance`, `src/handlers/
 | **3. Outbox retry (expired lease, preserved `event_id`, `attempts>=3`, fencing)** | **PASS** | Claim bản ghi `> 5m` & lease hết hạn `> 10m`, bỏ qua lease active & bản ghi mới; giữ nguyên `event_id` (`summary-consumer` dedup an toàn); `attempts=3` → `failed`; `lease_token` cũ bị từ chối khi lease bị thu hồi |
 | **4. Manual invoke (`mode` omitted)** | **PASS** | Chạy cả `daily` và `recovery` tuần tự, trả kết quả tổng hợp |
 
-### 6.3. Kết quả Triển khai & Kiểm thử Thực tế trên AWS (`ap-southeast-2`, Account `963348789774`)
-
-* **Hạ tầng đã triển khai (`infra/40-scheduler.sh`):**
-  * **Lambda:** `lambda-file-api-maintenance` (256 MB, 300s, VPC, gắn `DB_SECRET_ARN` và `SNS_TOPIC_ARN`).
-  * **Scheduler IAM Role:** `lambda-file-api-scheduler-role` (`scheduler.amazonaws.com` trust, `lambda:InvokeFunction` trên `lambda-file-api-maintenance`).
-  * **Schedules:**
-    * `lambda-file-api-daily-maintenance`: `cron(0 1 * * ? *)`, timezone `UTC`, `State: ENABLED`.
-    * `lambda-file-api-outbox-recovery`: `rate(5 minutes)`, timezone `UTC`, `State: ENABLED`.
+#### Triển khai & Kiểm thử trên AWS (`ap-southeast-2`, Account `963348789774`)
 * **Kết quả chạy `infra/41-scheduler-test.sh` trên AWS:**
   * Manual invoke `lambda-file-api-maintenance` (`{"source":"manual-test"}`) kết nối thành công tới RDS PostgreSQL trong VPC và trả về:
     `{"mode":"all","cleanupAudit":{"deletedRows":0,"batches":0},"detectStuck":{"stuckCount":0,"stuckFileIds":[],"failedNotificationsPublished":0},"outboxRetry":{"retriedCount":0,"successCount":0,"failedCount":0}}`.
-  * *Phạm vi chưa kiểm tra trực tiếp trên AWS:* Chưa chèn dữ liệu giả stuck job / outbox pending trực tiếp vào RDS để quan sát `detectStuck` / `outboxRetry` thay đổi bản ghi thật trên AWS.
+
+### 6.5. Nhận xét Kỹ thuật và Giới hạn Phạm vi
+* **Fenced Lease + `SKIP LOCKED`:** Giúp nhiều lượt chạy `recovery` (nếu chồng lấn) không tranh chấp cùng một dòng outbox và tránh giữ DB lock trong lúc chờ gọi mạng tới SNS.
+* **Phạm vi chưa kiểm chứng trực tiếp trên AWS:** Chưa chèn dữ liệu giả stuck job (`> 1h`) hoặc pending outbox (`> 5m`) trực tiếp vào RDS thật để quan sát `detectStuck` / `outboxRetry` biến đổi bản ghi trên AWS (logic này đã được kiểm chứng đầy đủ trong `test:phase5`).
 
 ---
 
-## 7. Phase 6 — Lambda Layer và Cache
+## 7. Chia sẻ Mã nguồn qua Lambda Layer & Kiến trúc Cache L1/L2 (Phase 6)
 
-> **Trạng thái:** **Deployed to AWS & Tested (`lambda-file-api-common:1` attached to 8 Lambdas; cold/warm container cache verified on AWS; Local test suite 6/6 PASS)** · Thử nghiệm nâng cấp Layer v1 → v2 và TTL 30s expiry trên AWS mới kiểm chứng ở local test suite.
+> **Trạng thái:** **Deployed to AWS & Verified (`lambda-file-api-common:1` attached to 8 Lambdas; L1 Container Cache & L2 ElastiCache Redis verified live on AWS; Local test suite 6/6 PASS + L2 Redis test)** · Thử nghiệm nâng cấp live Layer v1 → v2 và chờ hết hạn TTL 30s trên AWS được kiểm chứng ở local test suite.
 
-### 7.1. Phase 6A — Lambda Layer (`lambda-file-api-common`)
-* **Mục tiêu & Phạm vi tách Layer:** Chỉ đưa các module dùng chung thực sự (`pg-helper`, `logger`, `response-builder` và thư viện `pg` gồm 13 packages trong dependency tree) vào `layer/nodejs/node_modules/<pkg>/{package.json,index.js,index.d.ts}` (tương thích `nodejs24.x` CommonJS `NODE_PATH=/opt/nodejs/node_modules`). Business logic chuyên biệt (`excelProcessor`, `excelGenerator`, `excelParser`, `multipartParser`) và Phase 1 handlers giữ nguyên trong từng function package.
-* **Cấu hình TypeScript & Packaging:** `tsconfig.json` map `paths` (`pg-helper`, `logger`, `response-builder` → `src/layer/*.ts`) với `declaration: true`; `scripts/build-layer.mjs` đóng gói cấu trúc Layer chuẩn; `scripts/package.sh` loại trừ `pg*`, `pg-helper`, `logger`, `response-builder` khỏi zip của 8 functions Phase 2–5 (`with-layer`), giữ nguyên 5 functions Phase 1.
-* **Versioning:** `infra/50-layer.sh` publish version bất biến (`publish-layer-version`) và gắn ARN vào 8 functions; `logger` đính kèm `layerVersion` (`LAYER_VERSION`) giúp quan sát trực tiếp bản Layer đang chạy.
+### 7.1. Mục đích và Vấn đề Giải quyết
+Khi hệ thống mở rộng lên 8 Lambda functions trong VPC, mỗi function đều cần thư viện kết nối PostgreSQL (`pg`), logger và hàm dựng HTTP response. Nếu đóng gói lặp lại vào từng file zip sẽ làm tăng kích thước deploy và khó đồng bộ phiên bản. Bên cạnh đó, các request đọc trạng thái `GET /file/{id}` lặp lại nhiều lần sẽ tốn thời gian truy vấn RDS nếu không có lớp đệm (cache).
 
-### 7.2. Phase 6B — Lambda Execution Environment Cache
-* **Use case thực tế (`src/handlers/fileQuery.ts`):** `GET /file/{id}` sử dụng bounded `Map` (`MAX_CACHE_SIZE = 500`, `CACHE_TTL_MS = 30,000 ms`, lazy TTL eviction + LRU) ở module scope kèm `CONTAINER_ID`, `COLD_START_AT`, `invocationCount`, và `source: 'container-cache' | 'database'`. `GET /file/{id}/rows` luôn truy vấn trực tiếp PostgreSQL (không cache row data).
-* **Credential TTL & Rotation (`src/layer/pg-helper.ts`):** Secrets Manager cache có TTL 10 phút và tự động reset `pg.Pool` khi gặp mã lỗi xác thực PostgreSQL `28P01`/`28000`.
-* **Giới hạn & Phân biệt với ElastiCache:** Container cache có độ trễ ~0 ms nhưng **không chia sẻ** giữa các concurrent Lambda containers và mất khi container bị recycle. ElastiCache Redis/Valkey là tùy chọn nâng cao (có phí theo giờ), **không** triển khai tự động.
+Giai đoạn này giải quyết cả hai bài toán và phân định rõ ranh giới của ba khái niệm hay bị nhầm lẫn trong Lambda:
+1. **Lambda Layer (`lambda-file-api-common`):** Chỉ dùng để chia sẻ **mã nguồn và thư viện tĩnh**, không chia sẻ bộ nhớ lúc chạy.
+2. **L1 Container Cache:** Bộ nhớ đệm trong RAM của **từng execution environment** riêng lẻ, tốc độ cực nhanh (~0–1 ms) nhưng không chia sẻ sang container khác và mất khi container bị thu hồi.
+3. **L2 ElastiCache Redis:** Bộ nhớ đệm **dùng chung qua mạng VPC** cho mọi Lambda container chạy song song, tự động fallback về PostgreSQL khi Redis lỗi.
 
-### 7.3. Kết quả Kiểm thử Cục bộ (`npm run test:phase6`)
+### 7.2. Luồng Hoạt động Đọc Cache (`GET /file/{id}`)
+```mermaid
+flowchart LR
+    Req["GET /file/{id}"] --> L1{"L1 Container Cache (RAM, TTL 30s)"}
+    L1 -->|Hit| R1["Trả về (0-1 ms)"]
+    L1 -->|Miss| L2{"L2 ElastiCache Redis (VPC, TTL 30s)"}
+    L2 -->|Hit| Fill1["Ghi vào L1 & trả về (1-2 ms)"]
+    L2 -->|"Miss / Redis lỗi"| DB[("RDS PostgreSQL")]
+    DB --> Fill2["Ghi vào L2 + L1 & trả về"]
+```
+
+1. Khi client gọi `GET /file/{id}`, Lambda `file-query` kiểm tra **L1 Container Cache** trong RAM trước. Nếu trúng và còn hạn 30 giây, kết quả được trả về ngay lập tức.
+2. Nếu L1 không có (hoặc nhận tham số `?skipLocalCache=true`), hàm kiểm tra tiếp **L2 ElastiCache Redis**. Nếu trúng, hàm cập nhật lại L1 rồi trả kết quả.
+3. Nếu cả L1 và L2 đều trượt (hoặc Redis gặp lỗi/timeout), hàm truy vấn **RDS PostgreSQL**, ghi ngược kết quả vào cả L2 và L1 rồi trả về client. Riêng endpoint `GET /file/{id}/rows` luôn truy vấn trực tiếp PostgreSQL để đảm bảo phân trang chính xác.
+
+### 7.3. Chi tiết Triển khai Kỹ thuật
+* **Phase 6A — Lambda Layer (`infra/50-layer.sh`, `scripts/build-layer.mjs`, `scripts/package.sh`):**
+  * Chỉ đưa các module hạ tầng dùng chung (`pg-helper`, `logger`, `response-builder` và thư viện `pg` gồm 13 packages trong dependency tree) vào `layer/nodejs/node_modules/<pkg>/{package.json,index.js,index.d.ts}` (tương thích `nodejs24.x` CommonJS `NODE_PATH=/opt/nodejs/node_modules`). Business logic (`excelProcessor`, `excelGenerator`, `excelParser`, `multipartParser`) và Phase 1 handlers giữ nguyên trong từng function package.
+  * `tsconfig.json` map `paths` (`pg-helper`, `logger`, `response-builder` → `src/layer/*.ts`) với `declaration: true`; `scripts/package.sh` loại trừ các package này khỏi zip của 8 VPC functions (`with-layer`), và `logger` đính kèm `layerVersion` (`LAYER_VERSION`).
+* **Phase 6B — L1 Container Cache & Pool Rotation (`src/handlers/fileQuery.ts`, `src/layer/pg-helper.ts`):**
+  * Bounded `Map` (`MAX_CACHE_SIZE = 500`, `CACHE_TTL_MS = 30,000 ms`, lazy TTL eviction + LRU) ở module scope kèm `CONTAINER_ID`, `COLD_START_AT`, `invocationCount`, và `source: 'container-cache' | 'elasticache-redis' | 'database'`.
+  * Secrets Manager cache trong `pg-helper.ts` có TTL 10 phút và tự động reset `pg.Pool` khi gặp mã lỗi xác thực PostgreSQL `28P01`/`28000`.
+* **Phase 6C — L2 ElastiCache Redis (`infra/52-elasticache.sh`, `src/lib/redis.ts`):**
+  * Cụm Redis `lambda-file-api-redis` (`cache.t4g.micro`, engine `redis`, endpoint `lambda-file-api-redis.xdvixy.0001.apse2.cache.amazonaws.com:6379`), Security Group `sg-0c1334c60aea53be6` mở TCP `6379` từ `SG_LAMBDA` (`sg-066d3bf704547d093`).
+  * `ioredis` cấu hình `connectTimeout = 1000 ms`, `commandTimeout = 500 ms`, `maxRetriesPerRequest = 1`, tự động fallback về PostgreSQL khi Redis không phản hồi.
+
+### 7.4. Kết quả Triển khai và Kiểm thử Thực tế
+
+#### Kiểm thử Cục bộ (`npm run test:phase6` — 6/6 PASS + L2 Redis Test)
 
 | Kịch bản kiểm thử | Kết quả | Chi tiết xác minh |
 | :--- | :---: | :--- |
@@ -632,23 +758,16 @@ Sử dụng **1 Lambda function** (`lambda-file-api-maintenance`, `src/handlers/
 | **4. Bounded LRU eviction (`MAX_CACHE_SIZE=2`)** | **PASS** | Evict entry ít dùng gần nhất khi đầy |
 | **5. Concurrent container isolation** | **PASS** | Hai module instances có `containerId` khác nhau và đều cold-miss độc lập |
 | **6. Auth error (`28P01`) pool invalidation** | **PASS** | Tự động đóng và reset pool stale khi gặp lỗi xác thực |
+| **7. L2 Redis cross-container share & fallback** | **PASS** | Hai container L1 tách biệt chia sẻ dữ liệu qua L2 Redis (`0` DB query ở container 2); tự fallback về PostgreSQL khi Redis ngắt kết nối |
 
-### 7.4. Kết quả Triển khai & Kiểm thử Thực tế trên AWS (`ap-southeast-2`, Account `963348789774`)
-
+#### Triển khai & Kiểm thử trên AWS (`ap-southeast-2`, Account `963348789774`)
 * **Phase 6A — Lambda Layer (`infra/50-layer.sh`):**
-  * Đóng gói `lambda-file-api-common-layer.zip` (`164K`) chứa `pg` (13 packages) + `pg-helper`, `logger`, `response-builder`.
-  * Publish thành công `arn:aws:lambda:ap-southeast-2:963348789774:layer:lambda-file-api-common:1` và gắn cho cả **8** Lambda functions Phase 2–5 (`upload-to-s3`, `s3-processor`, `file-query`, `job-producer`, `job-consumer`, `audit-consumer`, `summary-consumer`, `maintenance`).
-* **Phase 6B — Container Cache (`infra/51-cache-test.sh` trên `GET /file/01b57c54-2d9e-4706-9875-41924b26cd92`):**
-  * **Sequential (`req=1..6`):** `req=1` ghi nhận cold start (`containerId=3a6f86c9`, `isColdStart=true`, `source=database`, `status=processed`); `req=2..6` đều hit cache trên cùng execution environment (`containerId=3a6f86c9`, `isColdStart=false`, `source=container-cache`).
-  * **Concurrent (`concurrent=1..6`):** Cả 6 request song song vẫn được định tuyến vào cùng warm container `3a6f86c9` (`source=container-cache`) do thời gian phản hồi từ RAM rất ngắn. Điều này phản ánh thực tế rằng số lượng container đồng thời phụ thuộc vào tốc độ xử lý và độ trùng thời điểm của request, không cố định.
-  * *Phạm vi chưa kiểm tra trực tiếp trên AWS:* Chưa thực hiện nâng cấp live Layer v1 → v2 và bài test chờ 31 giây hết hạn TTL sau khi `UPDATE` DB trên AWS (đã kiểm chứng ở local test suite).
-
-### 7.5. Phase 6C (Optional) — ElastiCache Redis Shared Cache (`Deployed to AWS & Tested`)
-
-* **Hạ tầng đã triển khai (`infra/52-elasticache.sh`):**
-  * **Cluster:** `lambda-file-api-redis` (`cache.t4g.micro`, engine `redis`, endpoint `lambda-file-api-redis.xdvixy.0001.apse2.cache.amazonaws.com:6379`), gắn Security Group `sg-0c1334c60aea53be6` mở TCP `6379` từ `SG_LAMBDA` (`sg-066d3bf704547d093`).
-  * **Kiến trúc L1 + L2 (`src/lib/redis.ts`, `src/handlers/fileQuery.ts`):** `GET /file/{id}` kiểm tra **L1 Container Cache** → **L2 ElastiCache Redis** (TTL 30s) → **PostgreSQL** (`database`), ghi ngược vào cả L2 và L1. `ioredis` cấu hình `connectTimeout=1000ms`, `commandTimeout=500ms`, `maxRetriesPerRequest=1`, tự fallback về PostgreSQL khi Redis lỗi.
-* **Kết quả đo hiệu năng thực tế trên AWS (`infra/53-redis-test.sh`, `fileId=01b57c54-2d9e-4706-9875-41924b26cd92`):**
+  * Đóng gói `lambda-file-api-common-layer.zip` (`164K`) chứa `pg` (13 packages) + 3 shared modules.
+  * Publish `arn:aws:lambda:ap-southeast-2:963348789774:layer:lambda-file-api-common:1` và gắn cho cả **8** VPC Lambda functions (`upload-to-s3`, `s3-processor`, `file-query`, `job-producer`, `job-consumer`, `audit-consumer`, `summary-consumer`, `maintenance`).
+* **Phase 6B — L1 Container Cache (`infra/51-cache-test.sh` trên `GET /file/01b57c54-2d9e-4706-9875-41924b26cd92`):**
+  * **Sequential (`req=1..6`):** `req=1` cold start (`containerId=3a6f86c9`, `isColdStart=true`, `source=database`, `status=processed`); `req=2..6` đều hit cache trên cùng execution environment (`containerId=3a6f86c9`, `isColdStart=false`, `source=container-cache`).
+  * **Concurrent (`concurrent=1..6`):** Cả 6 request song song vẫn được định tuyến vào cùng warm container `3a6f86c9` (`source=container-cache`) do thời gian phản hồi từ RAM rất ngắn.
+* **Phase 6C — L2 ElastiCache Redis (`infra/53-redis-test.sh` trên `fileId=01b57c54-2d9e-4706-9875-41924b26cd92`):**
 
 | Tầng đọc dữ liệu | Nguồn (`source`) | `latencyMs` đo được | Ghi chú |
 | :--- | :---: | :---: | :--- |
@@ -656,24 +775,25 @@ Sử dụng **1 Lambda function** (`lambda-file-api-maintenance`, `src/handlers/
 | **2. L2 ElastiCache Hit** (`?skipLocalCache=true`, 3 lần) | `elasticache-redis` | `1 ms`, `2 ms`, `2 ms` | Dùng chung được giữa các Lambda containers |
 | **3. L1 Container Cache Hit** (2 lần) | `container-cache` | `1 ms`, `0 ms` | In-process RAM, chỉ có hiệu lực trên cùng container |
 
-* **Kiểm thử cục bộ bổ sung (`npm run test:phase6` mục 7):** Xác minh 2 container L1 tách biệt chia sẻ được dữ liệu qua L2 Redis (`0` DB query ở container thứ 2) và tự fallback về PostgreSQL khi Redis bị ngắt kết nối.
+### 7.5. Nhận xét Kỹ thuật và Giới hạn Phạm vi
+* **Lưu ý thực nghiệm ElastiCache engine:** AWS CLI `create-cache-cluster` không hỗ trợ trực tiếp `--engine valkey` (yêu cầu `create-replication-group`), nên hệ thống triển khai single-node `cache.t4g.micro` với `--engine redis`.
+* **Phạm vi chưa kiểm chứng trực tiếp trên AWS:** Chưa thực hiện nâng cấp live Layer v1 → v2 và bài test chờ 31 giây hết hạn TTL sau khi `UPDATE` DB trực tiếp trên AWS (đã kiểm chứng trong `test:phase6`).
 
 ---
 
-## 8. Kiến trúc Tổng thể và Kết quả Kỹ thuật Tổng hợp
+## 8. Tổng kết Kiến trúc và Kết quả Kỹ thuật Hệ thống
 
 > **Trạng thái:** **Completed (Phases 1–6 Implemented, Tested Locally, and Deployed/Verified on AWS `ap-southeast-2`, Account `963348789774`)**.
 
-### 8.1. Tổng hợp Luồng Xử lý Cuối cùng
-Hệ thống `lambda-file-processing-api` tiến hóa từ API đồng bộ đơn giản ở Phase 1 thành pipeline xử lý file hướng sự kiện trên AWS Serverless:
-1. **API đồng bộ & Giới hạn nền tảng (Phase 1):** Xác định trần upload thực tế ~4.50 MiB raw qua API Gateway/Lambda `BUFFERED` do Base64 inflation (+33.3%), tối ưu CPU theo RAM (1,024 MB nhanh hơn 10.04× so với 128 MB), và streaming tải về tới 190 MiB qua Function URL `RESPONSE_STREAM`.
+### 8.1. Tổng hợp Hệ thống Hoàn chỉnh
+1. **Ranh giới đồng bộ & streaming (Phase 1):** Xác định trần upload thực tế ~4.50 MiB raw qua API Gateway/Lambda `BUFFERED` do Base64 inflation (+33.3%), tối ưu CPU theo RAM (1,024 MB nhanh hơn 10.04× so với 128 MB), và streaming tải về tới 190 MiB qua Function URL `RESPONSE_STREAM`.
 2. **Upload file lớn & ACID Persistence (Phase 2):** Vượt trần ~4.50 MiB bằng Presigned URL (`POST /upload-to-s3`) → S3 `input/*.xlsx` → `s3-processor` trong VPC → transaction PostgreSQL (`file_jobs`, `file_records`) → `processed/{fileId}/result.xlsx` (ngăn vòng lặp S3).
 3. **Reprocessing & Cô lập lỗi (Phase 3):** `POST /process-job` chuyển nguyên tử `failed/timeout → pending` và đẩy vào SQS (`VisibilityTimeout=900s`, `maxReceiveCount=3` → DLQ), tái sử dụng `processExcelFile` kèm `processing_jobs` (`180s` stale recovery).
-4. **Fan-out & Outbox (Phase 4):** Bật `SNS_TOPIC_ARN` ghi `outbox` (`FILE_PROCESSED` / `FILE_FAILED`) trong cùng transaction với `file_jobs`, publish qua SNS VPC Endpoint tới `audit-queue` (`processed`, `failed`) và `summary-queue` (`processed`), deduplicate độc lập qua `consumer_processed_events`.
+4. **Fan-out & Outbox (Phase 4):** Ghi `outbox` (`FILE_PROCESSED` / `FILE_FAILED`) trong cùng transaction với `file_jobs`, publish qua SNS VPC Endpoint tới `audit-queue` (`processed`, `failed`) và `summary-queue` (`processed`), deduplicate độc lập qua `consumer_processed_events`.
 5. **Tự động bảo trì & Phục hồi (Phase 5):** EventBridge Scheduler (`daily-maintenance` `cron(0 1 * * ? *) UTC` và `outbox-recovery` `rate(5 minutes) UTC`) dọn `audit_logs > 30 ngày`, timeout job kẹt `> 1 giờ`, và retry `outbox` bằng `FOR UPDATE SKIP LOCKED` + `lease_token`.
 6. **Code Reuse & Caching (Phase 6):** Tách `pg`, `pg-helper`, `logger`, `response-builder` vào Lambda Layer `lambda-file-api-common:1` (`164K`), dùng bounded LRU/TTL L1 container cache (30s, `0–1 ms`) trên `GET /file/{id}`, và bổ sung L2 ElastiCache Redis `cache.t4g.micro` (`1–2 ms` vs `779 ms` cold DB miss).
 
-### 8.2. Kết luận và Giới hạn Ghi nhận
-* **Kết quả đã kiểm chứng:** Toàn bộ 6 phases đã chạy và xác minh end-to-end trên AWS (`ap-southeast-2`) kèm bộ kiểm thử cục bộ (`test:local` 4/4, `test:phase2` 8/8, `test:phase3` 5/5, `test:phase4` 5/5, `test:phase5` 4/4, `test:phase6` 6/6).
-* **Giới hạn & phần chỉ kiểm chứng cục bộ:** Một số kịch bản biên (concurrent duplicate S3 invoke, transient retry 3 lần vào DLQ, `summary-consumer` reserved concurrency `0`, stuck job `> 1h` trên RDS, và Layer v1 → v2 live upgrade) được kiểm chứng bằng local mock test suite thay vì tạo tải/lỗi nhân tạo trực tiếp trên RDS/AWS.
-* **Trade-off chi phí & bảo mật:** Dùng chung `lambda-file-api-execution-role` cho các Lambdas (đơn giản cho môi trường học tập, không phải strict per-function role như production) và đặt RDS trong Private Subnet dùng 3 VPC Interface Endpoints thay cho NAT Gateway hoặc RDS Proxy.
+### 8.2. Kết luận và Trade-off Kiến trúc
+* **Kết quả kiểm chứng:** Toàn bộ 6 giai đoạn đã triển khai và xác minh end-to-end trên AWS (`ap-southeast-2`) kèm 6 bộ test cục bộ (`test:local` 4/4, `test:phase2` 8/8, `test:phase3` 5/5, `test:phase4` 5/5, `test:phase5` 4/4, `test:phase6` 6/6).
+* **Phạm vi kiểm chứng cục bộ:** Một số kịch bản biên (concurrent duplicate S3 invoke, transient retry 3 lần vào DLQ, `summary-consumer` reserved concurrency `0`, stuck job `> 1h` trên RDS, và Layer v1 → v2 live upgrade) được kiểm chứng bằng local mock test suite thay vì tạo lỗi/tải nhân tạo trực tiếp trên RDS/AWS.
+* **Trade-off chi phí & bảo mật:** Dùng chung `lambda-file-api-execution-role` cho các Lambdas (tối giản cho mục đích học tập, khác với strict per-function role trong production) và đặt RDS/Redis trong Private Subnet dùng 3 VPC Interface Endpoints (Secrets Manager, SQS, SNS) + S3 Gateway Endpoint thay cho NAT Gateway hoặc RDS Proxy.
