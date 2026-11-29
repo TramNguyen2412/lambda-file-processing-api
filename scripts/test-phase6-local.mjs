@@ -233,7 +233,62 @@ async function run() {
   assert.equal(recoveryRes.rows[0].ok, 1, 'Subsequent query succeeds on refreshed pool');
   console.log('   PASSED\n');
 
-  console.log('ALL PHASE 6 LOCAL TESTS PASSED (6/6)!');
+  // 7. Phase 6C: ElastiCache Redis L2 hit, shared state across containers, & graceful fallback
+  console.log('7. Testing Phase 6C ElastiCache Redis L2 hit, cross-container share, & graceful fallback...');
+  const { setRedisClientForTest } = require(`${distDir}/lib/redis`);
+  const redisStore = new Map();
+  let redisDown = false;
+
+  setRedisClientForTest({
+    async get(key) {
+      if (redisDown) throw new Error('ECONNREFUSED redis');
+      return redisStore.get(key) ?? null;
+    },
+    async set(key, value) {
+      if (redisDown) throw new Error('ECONNREFUSED redis');
+      redisStore.set(key, value);
+      return 'OK';
+    },
+  });
+
+  setDbPoolForTest({
+    async query(sql) {
+      dbQueryCount += 1;
+      if (sql.includes('FROM file_jobs')) {
+        return { rows: [{ ...jobs.get(f1), status: 'processed' }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    async connect() {
+      return { async query() { return { rows: [], rowCount: 0 }; }, release() {} };
+    },
+  });
+
+  const dbBefore6C = dbQueryCount;
+  // Container C misses L1 & L2 -> reads DB, populates L2 Redis
+  delete require.cache[require.resolve(fileQueryModulePath)];
+  const containerC = require(fileQueryModulePath);
+  const resC = JSON.parse((await containerC.handler({ routeKey: 'GET /file/{id}', rawPath: `/file/${f1}`, pathParameters: { id: f1 } }, dummyCtx)).body);
+  assert.equal(resC.source, 'database');
+  assert.equal(dbQueryCount, dbBefore6C + 1);
+
+  // Container D (fresh cold container, empty L1!) hits L2 ElastiCache Redis without querying DB
+  delete require.cache[require.resolve(fileQueryModulePath)];
+  const containerD = require(fileQueryModulePath);
+  const resD = JSON.parse((await containerD.handler({ routeKey: 'GET /file/{id}', rawPath: `/file/${f1}`, pathParameters: { id: f1 } }, dummyCtx)).body);
+  assert.equal(resD.source, 'elasticache-redis');
+  assert.equal(dbQueryCount, dbBefore6C + 1, 'L2 Redis hit must avoid DB query across containers');
+
+  // Redis outage -> graceful fallback to DB without throwing 500
+  redisDown = true;
+  delete require.cache[require.resolve(fileQueryModulePath)];
+  const containerE = require(fileQueryModulePath);
+  const resE = JSON.parse((await containerE.handler({ routeKey: 'GET /file/{id}', rawPath: `/file/${f1}`, pathParameters: { id: f1 } }, dummyCtx)).body);
+  assert.equal(resE.source, 'database', 'Redis failure must fall back gracefully to PostgreSQL');
+  setRedisClientForTest(null);
+  console.log('   PASSED\n');
+
+  console.log('ALL PHASE 6 LOCAL TESTS PASSED (7/7)!');
 }
 
 run().catch((err) => {

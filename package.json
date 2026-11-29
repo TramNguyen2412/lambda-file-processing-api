@@ -29,6 +29,7 @@
     "@aws-sdk/client-sqs": "^3.1178.0",
     "@aws-sdk/s3-request-presigner": "^3.1178.0",
     "exceljs": "^4.4.0",
+    "ioredis": "^6.1.0",
     "pg": "^8.23.1"
   }
 }

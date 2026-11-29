@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { APIGatewayProxyEventV2, APIGatewayProxyResultV2, Context } from 'aws-lambda';
 import { getDbPool } from '../lib/db';
 import { logger } from '../lib/logger';
+import { getRedisJson, isRedisEnabled, setRedisJson } from '../lib/redis';
 import { jsonResponse } from '../lib/response';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -128,9 +129,11 @@ export const handler = async (
   }
 
   const rowsRoute = isRowsRoute(event);
+  const skipLocalCache = event.queryStringParameters?.skipLocalCache === 'true';
   const now = Date.now();
+  const reqStart = Date.now();
 
-  if (!rowsRoute) {
+  if (!rowsRoute && !skipLocalCache) {
     const cached = getCached(fileId, now);
     if (cached) {
       cacheHits += 1;
@@ -144,6 +147,32 @@ export const handler = async (
       return jsonResponse(200, {
         ...cached,
         source: 'container-cache',
+        latencyMs: Date.now() - reqStart,
+        containerId: CONTAINER_ID,
+        isColdStart,
+        invocationCount,
+        cacheStats: { size: fileJobCache.size, hits: cacheHits, misses: cacheMisses },
+      });
+    }
+  }
+
+  if (!rowsRoute && isRedisEnabled()) {
+    const redisHit = await getRedisJson<CachedFileJob>(`file_job:${fileId}`);
+    if (redisHit) {
+      if (!skipLocalCache) {
+        setCached(fileId, redisHit, now);
+      }
+      logger.info('FILE_QUERY_REDIS_HIT', {
+        awsRequestId: context.awsRequestId,
+        fileId,
+        containerId: CONTAINER_ID,
+        isColdStart,
+        invocationCount,
+      });
+      return jsonResponse(200, {
+        ...redisHit,
+        source: 'elasticache-redis',
+        latencyMs: Date.now() - reqStart,
         containerId: CONTAINER_ID,
         isColdStart,
         invocationCount,
@@ -202,6 +231,9 @@ export const handler = async (
     if (!rowsRoute) {
       cacheMisses += 1;
       setCached(fileId, job, now);
+      if (isRedisEnabled()) {
+        await setRedisJson(`file_job:${fileId}`, job, Math.max(1, Math.round(CACHE_TTL_MS / 1000)));
+      }
       logger.info('FILE_QUERY_CACHE_MISS', {
         awsRequestId: context.awsRequestId,
         fileId,
@@ -212,6 +244,7 @@ export const handler = async (
       return jsonResponse(200, {
         ...job,
         source: 'database',
+        latencyMs: Date.now() - reqStart,
         containerId: CONTAINER_ID,
         isColdStart,
         invocationCount,
