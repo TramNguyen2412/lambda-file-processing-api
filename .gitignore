@@ -27,3 +27,8 @@ Thumbs.db
 
 # Coverage
 coverage/
+
+# Local planning docs
+PLAN.md
+docs/PLAN.md
+
