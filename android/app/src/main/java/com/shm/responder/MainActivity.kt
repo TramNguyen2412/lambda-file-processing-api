@@ -1,128 +1,117 @@
 package com.shm.responder
 
 import android.Manifest
-import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.firebase.messaging.FirebaseMessaging
+import androidx.fragment.app.Fragment
+import com.google.android.material.bottomnavigation.BottomNavigationView
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var apiUrlInput: EditText
-    private lateinit var workspaceIdInput: EditText
-    private lateinit var jwtInput: EditText
-    private lateinit var statusText: TextView
-    private lateinit var incidentContainer: LinearLayout
+    private lateinit var session: AppSessionManager
+    private lateinit var bottomNav: BottomNavigationView
+    private lateinit var topbarWsChip: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        session = AppSessionManager(this)
+
+        if (!session.store.hasSession()) {
+            startActivity(Intent(this, AuthActivity::class.java))
+            finish()
+            return
+        }
+        if (session.store.getWorkspaceId().isNullOrBlank()) {
+            startActivity(Intent(this, WorkspacePickerActivity::class.java))
+            finish()
+            return
+        }
+
         setContentView(R.layout.activity_main)
+        topbarWsChip = findViewById(R.id.topbarWsChip)
+        bottomNav = findViewById(R.id.bottomNav)
 
-        apiUrlInput = findViewById(R.id.apiUrlInput)
-        workspaceIdInput = findViewById(R.id.workspaceIdInput)
-        jwtInput = findViewById(R.id.jwtInput)
-        statusText = findViewById(R.id.statusText)
-        incidentContainer = findViewById(R.id.incidentContainer)
+        updateTopbarWorkspace()
+        topbarWsChip.setOnClickListener {
+            startActivity(Intent(this, WorkspacePickerActivity::class.java))
+        }
 
-        val prefs = getSharedPreferences("shm_prefs", Context.MODE_PRIVATE)
-        apiUrlInput.setText(prefs.getString("api_base_url", "https://d2fot19x1jnhff.cloudfront.net"))
-        workspaceIdInput.setText(prefs.getString("workspace_id", ""))
-        jwtInput.setText(prefs.getString("jwt_token", ""))
+        requestNotificationPermissionIfNeeded()
+        session.ensureFcmRegistered()
 
+        bottomNav.setOnItemSelectedListener { item ->
+            val fragment: Fragment = when (item.itemId) {
+                R.id.nav_dashboard -> DashboardFragment()
+                R.id.nav_incidents -> IncidentsFragment()
+                R.id.nav_notifications -> NotificationsFragment()
+                R.id.nav_settings -> SettingsFragment()
+                else -> DashboardFragment()
+            }
+            supportFragmentManager.beginTransaction()
+                .replace(R.id.mainFragmentContainer, fragment)
+                .commit()
+            true
+        }
+
+        if (savedInstanceState == null) {
+            bottomNav.selectedItemId = R.id.nav_dashboard
+        }
+        handleDeepLinkIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateTopbarWorkspace()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
+    }
+
+    private fun updateTopbarWorkspace() {
+        if (::topbarWsChip.isInitialized) {
+            topbarWsChip.text = "${session.store.getWorkspaceName()} ▾"
+        }
+    }
+
+    fun switchToTab(menuItemId: Int) {
+        if (::bottomNav.isInitialized) {
+            bottomNav.selectedItemId = menuItemId
+        }
+    }
+
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        val incidentId = intent?.getStringExtra(ShmFirebaseMessagingService.EXTRA_INCIDENT_ID).orEmpty()
+        val wsId = intent?.getStringExtra(ShmFirebaseMessagingService.EXTRA_WORKSPACE_ID)
+            ?.takeIf { it.isNotBlank() } ?: session.store.getWorkspaceId().orEmpty()
+        val notifId = intent?.getStringExtra(ShmFirebaseMessagingService.EXTRA_NOTIFICATION_ID).orEmpty()
+
+        if (notifId.isNotBlank()) {
+            Thread { runCatching { session.apiClient().markNotificationRead(notifId) } }.start()
+        }
+        if (incidentId.isNotBlank() && wsId.isNotBlank()) {
+            val detailIntent = Intent(this, IncidentDetailActivity::class.java).apply {
+                putExtra(IncidentDetailActivity.EXTRA_WORKSPACE_ID, wsId)
+                putExtra(IncidentDetailActivity.EXTRA_INCIDENT_ID, incidentId)
+            }
+            startActivity(detailIntent)
+            intent?.removeExtra(ShmFirebaseMessagingService.EXTRA_INCIDENT_ID)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
-
-        findViewById<Button>(R.id.registerDeviceBtn).setOnClickListener {
-            savePrefs()
-            FirebaseMessaging.getInstance().token.addOnSuccessListener { fcmToken ->
-                runAsync {
-                    client().registerDeviceToken(fcmToken)
-                    runOnUiThread {
-                        statusText.text = getString(R.string.device_registered)
-                    }
-                }
-            }.addOnFailureListener {
-                Toast.makeText(this, "FCM token unavailable: ${it.message}", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        findViewById<Button>(R.id.refreshIncidentsBtn).setOnClickListener {
-            savePrefs()
-            loadIncidents()
-        }
-    }
-
-    private fun savePrefs() {
-        getSharedPreferences("shm_prefs", Context.MODE_PRIVATE).edit()
-            .putString("api_base_url", apiUrlInput.text.toString().trim())
-            .putString("workspace_id", workspaceIdInput.text.toString().trim())
-            .putString("jwt_token", jwtInput.text.toString().trim())
-            .apply()
-    }
-
-    private fun client(): ShmApiClient = ShmApiClient(
-        apiUrlInput.text.toString().trim(),
-        jwtInput.text.toString().trim(),
-    )
-
-    private fun loadIncidents() {
-        val wsId = workspaceIdInput.text.toString().trim()
-        if (wsId.isEmpty()) return
-        runAsync {
-            val incidents = client().listOpenIncidents(wsId)
-            runOnUiThread {
-                incidentContainer.removeAllViews()
-                statusText.text = "Loaded ${incidents.size} open incident(s)"
-                for (inc in incidents) {
-                    val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 12, 0, 12) }
-                    val label = TextView(this).apply {
-                        text = "[${inc.severity.uppercase()}] ${inc.title} (${inc.status})"
-                    }
-                    val ackBtn = Button(this).apply {
-                        text = if (inc.acknowledged) "Acknowledged" else "Acknowledge"
-                        isEnabled = !inc.acknowledged
-                        setOnClickListener {
-                            runAsync {
-                                client().acknowledgeIncident(wsId, inc.incidentId)
-                                loadIncidents()
-                            }
-                        }
-                    }
-                    val resolveBtn = Button(this).apply {
-                        text = "Resolve"
-                        setOnClickListener {
-                            runAsync {
-                                client().resolveIncident(wsId, inc.incidentId)
-                                loadIncidents()
-                            }
-                        }
-                    }
-                    row.addView(label)
-                    row.addView(ackBtn)
-                    row.addView(resolveBtn)
-                    incidentContainer.addView(row)
-                }
-            }
-        }
-    }
-
-    private fun runAsync(block: () -> Unit) {
-        Thread {
-            runCatching(block).onFailure { err ->
-                runOnUiThread { statusText.text = "Error: ${err.message}" }
-            }
-        }.start()
     }
 }

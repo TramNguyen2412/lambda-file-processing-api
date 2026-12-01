@@ -1,57 +1,63 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="@color/shm_bg"
+    android:orientation="vertical">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="16dp">
+        android:background="@color/shm_navy"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="12dp">
 
-        <EditText
-            android:id="@+id/apiUrlInput"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="API Base URL (https://...cloudfront.net)"
-            android:inputType="textUri" />
-
-        <EditText
-            android:id="@+id/workspaceIdInput"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Workspace ID (UUID)" />
-
-        <EditText
-            android:id="@+id/jwtInput"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Cognito JWT Token"
-            android:inputType="textPassword" />
-
-        <Button
-            android:id="@+id/registerDeviceBtn"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Register FCM Device" />
-
-        <Button
-            android:id="@+id/refreshIncidentsBtn"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Refresh Open Incidents" />
+        <ImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:contentDescription="SHM"
+            android:src="@drawable/ic_shield_check" />
 
         <TextView
-            android:id="@+id/statusText"
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:paddingTop="8dp"
-            android:text="Ready" />
+            android:layout_marginStart="10dp"
+            android:layout_weight="1"
+            android:text="SHM Responder"
+            android:textColor="@color/shm_surface"
+            android:textSize="17sp"
+            android:textStyle="bold" />
 
-        <LinearLayout
-            android:id="@+id/incidentContainer"
-            android:layout_width="match_parent"
+        <TextView
+            android:id="@+id/topbarWsChip"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:orientation="vertical" />
+            android:background="@drawable/bg_pill"
+            android:backgroundTint="@color/shm_navy_light"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="6dp"
+            android:text="Workspace"
+            android:textColor="@color/shm_surface"
+            android:textSize="12sp"
+            android:textStyle="bold" />
     </LinearLayout>
-</ScrollView>
+
+    <FrameLayout
+        android:id="@+id/mainFragmentContainer"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+    <com.google.android.material.bottomnavigation.BottomNavigationView
+        android:id="@+id/bottomNav"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/shm_surface"
+        app:itemIconTint="@color/shm_blue"
+        app:itemTextColor="@color/shm_text"
+        app:labelVisibilityMode="labeled"
+        app:menu="@menu/bottom_nav_menu" />
+</LinearLayout>

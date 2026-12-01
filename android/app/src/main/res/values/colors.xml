@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="shm_navy">#0F1B33</color>
+    <color name="shm_navy_light">#192949</color>
+    <color name="shm_blue">#2563EB</color>
+    <color name="shm_blue_dark">#1D4ED8</color>
+    <color name="shm_blue_soft">#EFF6FF</color>
+    <color name="shm_bg">#F4F7FB</color>
+    <color name="shm_surface">#FFFFFF</color>
+    <color name="shm_border">#E2E8F0</color>
+    <color name="shm_text">#0F172A</color>
+    <color name="shm_muted">#64748B</color>
+    <color name="shm_ok">#10B981</color>
+    <color name="shm_ok_soft">#ECFDF5</color>
+    <color name="shm_ok_text">#065F46</color>
+    <color name="shm_warn">#F59E0B</color>
+    <color name="shm_warn_soft">#FFFBEB</color>
+    <color name="shm_warn_text">#92400E</color>
+    <color name="shm_danger">#EF4444</color>
+    <color name="shm_danger_soft">#FEF2F2</color>
+    <color name="shm_danger_text">#B91C1C</color>
+</resources>
