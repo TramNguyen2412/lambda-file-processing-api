@@ -51,3 +51,18 @@ export function signOut(email: string): void {
   const user = new CognitoUser({ Username: email, Pool: getUserPool() });
   user.signOut();
 }
+
+export async function refreshSessionToken(): Promise<string | null> {
+  if (!isCognitoConfigured) return null;
+  const user = getUserPool().getCurrentUser();
+  if (!user) return null;
+  return new Promise<string | null>((resolve) => {
+    user.getSession((err: Error | null, session: { isValid: () => boolean; getIdToken: () => { getJwtToken: () => string } } | null) => {
+      if (err || !session || !session.isValid()) {
+        resolve(null);
+      } else {
+        resolve(session.getIdToken().getJwtToken());
+      }
+    });
+  });
+}

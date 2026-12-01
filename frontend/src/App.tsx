@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { NavLink, Route, Routes, useNavigate, useSearchParams } from 'react-router-dom';
 import { apiFetch } from './api/client';
-import { confirmSignUp, isCognitoConfigured, signIn, signOut, signUp } from './auth/cognito';
+import { confirmSignUp, isCognitoConfigured, refreshSessionToken, signIn, signOut, signUp } from './auth/cognito';
 import { Sparkline } from './components/DashboardCharts';
 import {
   IconBell,
@@ -186,9 +186,23 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (jwt) {
-      loadWorkspaces(jwt).catch((e) => setError((e as Error).message));
-    }
+    if (!jwt) return;
+    loadWorkspaces(jwt).catch(async (e) => {
+      const msg = (e as Error).message || '';
+      if (msg.includes('401')) {
+        const refreshed = await refreshSessionToken();
+        if (refreshed && refreshed !== jwt) {
+          localStorage.setItem('shm_jwt', refreshed);
+          setJwt(refreshed);
+          return;
+        }
+        localStorage.removeItem('shm_jwt');
+        setJwt(null);
+        setError('Session expired. Please sign in again.');
+        return;
+      }
+      setError(msg);
+    });
   }, [jwt]);
 
   useEffect(() => {
