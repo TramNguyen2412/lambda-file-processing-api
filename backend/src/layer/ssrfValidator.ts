@@ -180,7 +180,16 @@ export async function probeHttpEndpoint(params: {
             method: params.method,
             timeout: Math.min(Math.max(params.timeoutMs, 1000), 15000),
             servername: isHttps ? target.url.hostname : undefined,
-            lookup: (_host, _opts, cb) => cb(null, target.resolvedIp, target.family),
+            lookup: (_host, opts, cb) => {
+              if (opts && (opts as { all?: boolean }).all) {
+                (cb as unknown as (err: null, addresses: Array<{ address: string; family: number }>) => void)(
+                  null,
+                  [{ address: target.resolvedIp, family: target.family }],
+                );
+              } else {
+                cb(null, target.resolvedIp, target.family);
+              }
+            },
             headers: {
               'User-Agent': 'SHM-HealthCheck/1.0',
               Accept: '*/*',
