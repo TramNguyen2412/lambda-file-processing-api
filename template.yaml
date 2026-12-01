@@ -460,7 +460,7 @@ Resources:
               - Effect: Allow
                 Action: ses:SendEmail
                 Resource:
-                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesSenderEmail}
+                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*
                   - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${SesConfigurationSet}
 
   InvitationHandlerFunction:
@@ -1809,7 +1809,7 @@ Resources:
               - Effect: Allow
                 Action: ses:SendEmail
                 Resource:
-                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesSenderEmail}
+                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*
                   - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${SesConfigurationSet}
 
   EmailSenderFunction:
