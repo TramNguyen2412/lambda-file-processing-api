@@ -5,8 +5,8 @@ import {
   CognitoUserPool,
 } from 'amazon-cognito-identity-js';
 
-const USER_POOL_ID = import.meta.env.VITE_COGNITO_USER_POOL_ID || '';
-const CLIENT_ID = import.meta.env.VITE_COGNITO_CLIENT_ID || '';
+const USER_POOL_ID = import.meta.env.VITE_COGNITO_USER_POOL_ID || 'ap-southeast-2_C9gL8d7oB';
+const CLIENT_ID = import.meta.env.VITE_COGNITO_CLIENT_ID || '4asn9au63bobbthj5tv02qm0so';
 
 export const isCognitoConfigured = Boolean(USER_POOL_ID && CLIENT_ID);
 
