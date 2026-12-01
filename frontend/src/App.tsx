@@ -1,0 +1,609 @@
+import React, { useEffect, useState } from 'react';
+import { NavLink, Route, Routes, useNavigate, useSearchParams } from 'react-router-dom';
+import { apiFetch } from './api/client';
+import { confirmSignUp, isCognitoConfigured, signIn, signOut, signUp } from './auth/cognito';
+import { Sparkline } from './components/DashboardCharts';
+import {
+  IconBell,
+  IconDashboard,
+  IconIncidents,
+  IconMenu,
+  IconMonitors,
+  IconReports,
+  IconSearch,
+  IconSettings,
+  IconWorkspaces,
+  ShmShieldLogo,
+} from './components/Icons';
+import { IncidentPanel } from './components/IncidentPanel';
+import { MonitoringPanel } from './components/MonitoringPanel';
+import { NotificationCenter } from './components/NotificationCenter';
+import { ReportsPanel } from './components/ReportsPanel';
+import { AuthPage } from './pages/AuthPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { PublicStatusPage } from './pages/PublicStatusPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { WorkspacesPage } from './pages/WorkspacesPage';
+import type {
+  CheckResultSummary,
+  IncidentSummary,
+  Invitation,
+  Member,
+  MonitorSummary,
+  NotificationSummary,
+  ReportMetricsSummary,
+  Workspace,
+} from './types';
+
+function AcceptInvitePage({ token, onColdResume }: { token: string | null; onColdResume: (v: boolean) => void }) {
+  const [searchParams] = useSearchParams();
+  const [inviteToken, setInviteToken] = useState(searchParams.get('token') || '');
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errMsg, setErrMsg] = useState('');
+
+  async function handleAccept(e: React.FormEvent) {
+    e.preventDefault();
+    setErrMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<{ accepted: boolean; workspaceId: string; role: string }>('/api/invitations/accept', {
+        method: 'POST',
+        token,
+        onColdResume,
+        body: JSON.stringify({ token: inviteToken }),
+      });
+      setStatusMsg(`Joined workspace ${res.workspaceId} as ${res.role}.`);
+    } catch (err) {
+      setErrMsg((err as Error).message);
+    }
+  }
+
+  return (
+    <div className="card">
+      <div className="card-header">
+        <h3>Accept Workspace Invitation</h3>
+      </div>
+      {!token && <p className="banner">Please sign in first with the invited email address to accept.</p>}
+      <form onSubmit={handleAccept} className="row">
+        <input
+          placeholder="Invitation token"
+          value={inviteToken}
+          onChange={(e) => setInviteToken(e.target.value)}
+          style={{ minWidth: 320 }}
+          required
+        />
+        <button type="submit" disabled={!token}>
+          Accept Invitation
+        </button>
+      </form>
+      {statusMsg && <p className="ok-text">{statusMsg}</p>}
+      {errMsg && <div className="banner error-banner" style={{ marginTop: 12 }}>{errMsg}</div>}
+    </div>
+  );
+}
+
+export default function App() {
+  const navigate = useNavigate();
+  const [jwt, setJwt] = useState<string | null>(() => localStorage.getItem('shm_jwt'));
+  const [userEmail, setUserEmail] = useState<string>(() => localStorage.getItem('shm_email') || '');
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'confirm'>('login');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [nameInput, setNameInput] = useState('');
+  const [codeInput, setCodeInput] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [coldResuming, setColdResuming] = useState(false);
+  const [error, setError] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [activeWsId, setActiveWsId] = useState<string>('');
+  const [newWsName, setNewWsName] = useState('');
+  const [newWsSlug, setNewWsSlug] = useState('');
+  const [members, setMembers] = useState<Member[]>([]);
+  const [invitations, setInvitations] = useState<Invitation[]>([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState<'responder' | 'viewer' | 'admin'>('responder');
+
+  const [monitors, setMonitors] = useState<MonitorSummary[]>([]);
+  const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
+  const [checks, setChecks] = useState<CheckResultSummary[]>([]);
+  const [metrics, setMetrics] = useState<ReportMetricsSummary | null>(null);
+  const [notifications, setNotifications] = useState<NotificationSummary[]>([]);
+  const [overviewDays, setOverviewDays] = useState<number>(7);
+  const [dashLoading, setDashLoading] = useState(false);
+
+  const activeWs = workspaces.find((w) => w.workspace_id === activeWsId) || null;
+  const openIncidentCount = incidents.filter((i) => i.status !== 'resolved').length;
+  const unreadNotifCount = notifications.filter((n) => !n.read_at).length;
+
+  async function loadWorkspaces(tokenToUse = jwt) {
+    if (!tokenToUse) return;
+    const res = await apiFetch<{ workspaces: Workspace[] }>('/api/workspaces', {
+      token: tokenToUse,
+      onColdResume: setColdResuming,
+    });
+    setWorkspaces(res.workspaces);
+    if (res.workspaces.length === 0) {
+      setActiveWsId('');
+    } else if (!activeWsId || !res.workspaces.some((w) => w.workspace_id === activeWsId)) {
+      setActiveWsId(res.workspaces[0].workspace_id);
+    }
+  }
+
+  async function loadWorkspaceDetails(wsId: string, role?: string) {
+    if (!jwt || !wsId) return;
+    const mRes = await apiFetch<{ members: Member[] }>(`/api/workspaces/${wsId}/members`, {
+      token: jwt,
+      onColdResume: setColdResuming,
+    });
+    setMembers(mRes.members);
+    if (role === 'owner' || role === 'admin') {
+      const iRes = await apiFetch<{ invitations: Invitation[] }>(`/api/workspaces/${wsId}/invitations`, {
+        token: jwt,
+        onColdResume: setColdResuming,
+      });
+      setInvitations(iRes.invitations);
+    } else {
+      setInvitations([]);
+    }
+  }
+
+  async function loadDashboardTelemetry(wsId: string, days: number) {
+    if (!jwt || !wsId) return;
+    setDashLoading(true);
+    try {
+      const [monRes, incRes, metRes, notifRes] = await Promise.all([
+        apiFetch<{ monitors: MonitorSummary[] }>(`/api/workspaces/${wsId}/monitors`, { token: jwt, onColdResume: setColdResuming }),
+        apiFetch<{ incidents: IncidentSummary[] }>(`/api/workspaces/${wsId}/incidents`, { token: jwt, onColdResume: setColdResuming }),
+        apiFetch<{ metrics: ReportMetricsSummary }>(`/api/workspaces/${wsId}/reports/metrics?days=${days}`, {
+          token: jwt,
+          onColdResume: setColdResuming,
+        }),
+        apiFetch<{ notifications: NotificationSummary[] }>('/api/notifications', { token: jwt, onColdResume: setColdResuming }),
+      ]);
+      setMonitors(monRes.monitors || []);
+      setIncidents(incRes.incidents || []);
+      setMetrics(metRes.metrics || null);
+      setNotifications(notifRes.notifications || []);
+
+      const firstMonitor = (monRes.monitors || [])[0];
+      if (firstMonitor) {
+        const chkRes = await apiFetch<{ checks: CheckResultSummary[] }>(
+          `/api/workspaces/${wsId}/monitors/${firstMonitor.monitor_id}/checks`,
+          { token: jwt, onColdResume: setColdResuming },
+        );
+        setChecks(chkRes.checks || []);
+      } else {
+        setChecks([]);
+      }
+    } finally {
+      setDashLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (jwt) {
+      loadWorkspaces(jwt).catch((e) => setError((e as Error).message));
+    }
+  }, [jwt]);
+
+  useEffect(() => {
+    if (activeWs) {
+      loadWorkspaceDetails(activeWs.workspace_id, activeWs.role).catch((e) => setError((e as Error).message));
+      loadDashboardTelemetry(activeWs.workspace_id, overviewDays).catch((e) => setError((e as Error).message));
+    } else {
+      setMembers([]);
+      setInvitations([]);
+      setMonitors([]);
+      setIncidents([]);
+      setChecks([]);
+      setMetrics(null);
+    }
+  }, [activeWsId, overviewDays]);
+
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setInfoMsg('');
+    setAuthLoading(true);
+    try {
+      if (authMode === 'signup') {
+        await signUp(emailInput.trim().toLowerCase(), passwordInput, nameInput.trim());
+        setAuthMode('confirm');
+        setInfoMsg('Verification code sent to your email.');
+      } else if (authMode === 'confirm') {
+        await confirmSignUp(emailInput.trim().toLowerCase(), codeInput.trim());
+        setAuthMode('login');
+        setInfoMsg('Account confirmed. You can now sign in.');
+      } else {
+        const token = await signIn(emailInput.trim().toLowerCase(), passwordInput);
+        localStorage.setItem('shm_jwt', token);
+        localStorage.setItem('shm_email', emailInput.trim().toLowerCase());
+        setUserEmail(emailInput.trim().toLowerCase());
+        setJwt(token);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  function handleLogout() {
+    signOut(userEmail);
+    localStorage.removeItem('shm_jwt');
+    localStorage.removeItem('shm_email');
+    setJwt(null);
+    setWorkspaces([]);
+    setActiveWsId('');
+    setError('');
+    setInfoMsg('');
+  }
+
+  async function handleCreateWorkspace(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    try {
+      const res = await apiFetch<{ workspace: Workspace }>('/api/workspaces', {
+        method: 'POST',
+        token: jwt,
+        onColdResume: setColdResuming,
+        body: JSON.stringify({ name: newWsName, slug: newWsSlug }),
+      });
+      setNewWsName('');
+      setNewWsSlug('');
+      setWorkspaces((prev) => [...prev, res.workspace]);
+      setActiveWsId(res.workspace.workspace_id);
+      setInfoMsg(`Workspace "${res.workspace.name}" created.`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleInvite(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeWs) return;
+    setError('');
+    try {
+      await apiFetch(`/api/workspaces/${activeWs.workspace_id}/invite`, {
+        method: 'POST',
+        token: jwt,
+        onColdResume: setColdResuming,
+        body: JSON.stringify({ email: inviteEmail, role: inviteRole }),
+      });
+      setInviteEmail('');
+      setInfoMsg('Invitation sent.');
+      await loadWorkspaceDetails(activeWs.workspace_id, activeWs.role);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleRoleChange(userId: string, role: string) {
+    if (!activeWs) return;
+    setError('');
+    try {
+      await apiFetch(`/api/workspaces/${activeWs.workspace_id}/members/${userId}`, {
+        method: 'PATCH',
+        token: jwt,
+        onColdResume: setColdResuming,
+        body: JSON.stringify({ role }),
+      });
+      await loadWorkspaceDetails(activeWs.workspace_id, activeWs.role);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleTransferOwnership(newOwnerId: string) {
+    if (!activeWs) return;
+    setError('');
+    try {
+      await apiFetch(`/api/workspaces/${activeWs.workspace_id}/transfer-ownership`, {
+        method: 'POST',
+        token: jwt,
+        onColdResume: setColdResuming,
+        body: JSON.stringify({ newOwnerId }),
+      });
+      await loadWorkspaces(jwt);
+      await loadWorkspaceDetails(activeWs.workspace_id, 'admin');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  const initials = (userEmail || 'U').slice(0, 2).toUpperCase();
+  const hasDownMonitors = monitors.some((m) => m.health_state === 'down');
+  const systemHealthy = openIncidentCount === 0 && !hasDownMonitors;
+
+  return (
+    <Routes>
+      <Route path="/status/:slug" element={<PublicStatusPage />} />
+      <Route
+        path="*"
+        element={
+          !jwt ? (
+            <AuthPage
+              authMode={authMode}
+              setAuthMode={setAuthMode}
+              emailInput={emailInput}
+              setEmailInput={setEmailInput}
+              passwordInput={passwordInput}
+              setPasswordInput={setPasswordInput}
+              nameInput={nameInput}
+              setNameInput={setNameInput}
+              codeInput={codeInput}
+              setCodeInput={setCodeInput}
+              isCognitoConfigured={isCognitoConfigured}
+              loading={authLoading}
+              error={error}
+              infoMsg={infoMsg}
+              onSubmit={handleAuthSubmit}
+            />
+          ) : (
+            <div className="app-layout">
+              <div
+                className={`sidebar-backdrop ${sidebarOpen ? 'open' : ''}`}
+                onClick={() => setSidebarOpen(false)}
+              />
+              <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`}>
+                <div className="sidebar-brand">
+                  <ShmShieldLogo size={30} />
+                  <div>
+                    <div className="sidebar-brand-title">SHM</div>
+                    <div className="sidebar-brand-sub">Service Health &amp; Incident</div>
+                  </div>
+                </div>
+
+                <nav className="sidebar-nav" aria-label="Main navigation">
+                  <NavLink to="/" end className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                    <IconDashboard />
+                    <span>Dashboard</span>
+                  </NavLink>
+                  <NavLink to="/workspaces" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                    <IconWorkspaces />
+                    <span>Workspaces</span>
+                  </NavLink>
+                  <NavLink to="/monitors" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                    <IconMonitors />
+                    <span>Monitors</span>
+                  </NavLink>
+                  <NavLink to="/incidents" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                    <IconIncidents />
+                    <span>Incidents</span>
+                    {openIncidentCount > 0 && <span className="nav-badge">{openIncidentCount}</span>}
+                  </NavLink>
+                  <NavLink to="/reports" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                    <IconReports />
+                    <span>Reports</span>
+                  </NavLink>
+                  <NavLink to="/notifications" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                    <IconBell />
+                    <span>Notifications</span>
+                    {unreadNotifCount > 0 && <span className="nav-badge nav-badge-blue">{unreadNotifCount}</span>}
+                  </NavLink>
+                  <NavLink to="/settings" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                    <IconSettings />
+                    <span>Settings</span>
+                  </NavLink>
+                </nav>
+
+                <div className="sidebar-status-card">
+                  <div className="sidebar-status-row">
+                    <span className="status-dot" style={{ background: systemHealthy ? '#22c55e' : '#f59e0b' }} />
+                    <span>System Status</span>
+                  </div>
+                  <div className="sidebar-status-sub">
+                    {systemHealthy
+                      ? 'All systems operational'
+                      : `${openIncidentCount} open incident(s)`}
+                  </div>
+                  <Sparkline
+                    id="sidebar-health"
+                    values={checks.length >= 2 ? checks.slice(0, 8).map((c) => c.response_ms ?? 50) : [20, 28, 22, 30, 24]}
+                    color={systemHealthy ? '#22c55e' : '#f59e0b'}
+                    height={26}
+                  />
+                </div>
+              </aside>
+
+              <div className="main-area">
+                <header className="topbar">
+                  <div className="topbar-left">
+                    <button
+                      type="button"
+                      className="mobile-menu-btn"
+                      onClick={() => setSidebarOpen(true)}
+                      aria-label="Open navigation"
+                    >
+                      <IconMenu />
+                    </button>
+                    <div className="search-box">
+                      <IconSearch />
+                      <input
+                        type="search"
+                        placeholder="Search monitors, incidents..."
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="topbar-right">
+                    <select
+                      aria-label="Active workspace"
+                      className="ws-select"
+                      value={activeWsId}
+                      onChange={(e) => setActiveWsId(e.target.value)}
+                    >
+                      {workspaces.length === 0 && <option value="">No workspace</option>}
+                      {workspaces.map((w) => (
+                        <option key={w.workspace_id} value={w.workspace_id}>
+                          {w.name} ({w.role})
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      className="icon-bell-btn"
+                      onClick={() => navigate('/notifications')}
+                      aria-label="Notifications"
+                    >
+                      <IconBell size={17} />
+                      {unreadNotifCount > 0 && <span className="bell-count">{unreadNotifCount}</span>}
+                    </button>
+
+                    <div className="user-pill">
+                      <span className="user-avatar">{initials}</span>
+                      <span className="user-email">{userEmail || 'Account'}</span>
+                    </div>
+
+                    <button type="button" className="secondary" onClick={handleLogout}>
+                      Sign out
+                    </button>
+                  </div>
+                </header>
+
+                <main className="main-content">
+                  {coldResuming && (
+                    <div className="banner">
+                      Database is waking from auto-pause (Aurora Serverless v2). Retrying automatically...
+                    </div>
+                  )}
+                  {error && <div className="banner error-banner">{error}</div>}
+                  {infoMsg && <div className="banner success-banner">{infoMsg}</div>}
+
+                  <Routes>
+                    <Route
+                      path="/"
+                      element={
+                        <DashboardPage
+                          workspaces={workspaces}
+                          activeWs={activeWs}
+                          monitors={monitors}
+                          incidents={incidents}
+                          checks={checks}
+                          metrics={metrics}
+                          days={overviewDays}
+                          onDaysChange={setOverviewDays}
+                          loading={dashLoading}
+                          searchQuery={searchQuery}
+                        />
+                      }
+                    />
+                    <Route
+                      path="/workspaces"
+                      element={
+                        <WorkspacesPage
+                          workspaces={workspaces}
+                          activeWs={activeWs}
+                          onSelectWorkspace={setActiveWsId}
+                          newWsName={newWsName}
+                          setNewWsName={setNewWsName}
+                          newWsSlug={newWsSlug}
+                          setNewWsSlug={setNewWsSlug}
+                          onCreateWorkspace={handleCreateWorkspace}
+                          members={members}
+                          invitations={invitations}
+                          inviteEmail={inviteEmail}
+                          setInviteEmail={setInviteEmail}
+                          inviteRole={inviteRole}
+                          setInviteRole={setInviteRole}
+                          onInvite={handleInvite}
+                          onRoleChange={handleRoleChange}
+                          onTransferOwnership={handleTransferOwnership}
+                        />
+                      }
+                    />
+                    <Route
+                      path="/monitors"
+                      element={
+                        activeWs ? (
+                          <MonitoringPanel
+                            workspaceId={activeWs.workspace_id}
+                            role={activeWs.role}
+                            token={jwt}
+                            onColdResume={setColdResuming}
+                            onError={setError}
+                          />
+                        ) : (
+                          <div className="card">Select or create a workspace to manage monitors.</div>
+                        )
+                      }
+                    />
+                    <Route
+                      path="/incidents"
+                      element={
+                        activeWs ? (
+                          <IncidentPanel
+                            workspaceId={activeWs.workspace_id}
+                            role={activeWs.role}
+                            token={jwt}
+                            members={members}
+                            onColdResume={setColdResuming}
+                            onError={setError}
+                          />
+                        ) : (
+                          <div className="card">Select or create a workspace to manage incidents.</div>
+                        )
+                      }
+                    />
+                    <Route
+                      path="/reports"
+                      element={
+                        activeWs ? (
+                          <ReportsPanel
+                            workspaceId={activeWs.workspace_id}
+                            role={activeWs.role}
+                            token={jwt}
+                            onColdResume={setColdResuming}
+                            onError={setError}
+                          />
+                        ) : (
+                          <div className="card">Select or create a workspace to view reports.</div>
+                        )
+                      }
+                    />
+                    <Route
+                      path="/notifications"
+                      element={
+                        activeWs ? (
+                          <NotificationCenter
+                            workspaceId={activeWs.workspace_id}
+                            token={jwt}
+                            onColdResume={setColdResuming}
+                          />
+                        ) : (
+                          <div className="card">Select or create a workspace to view notifications.</div>
+                        )
+                      }
+                    />
+                    <Route
+                      path="/settings"
+                      element={
+                        <SettingsPage
+                          activeWs={activeWs}
+                          token={jwt}
+                          userEmail={userEmail}
+                          onColdResume={setColdResuming}
+                          onError={setError}
+                          onWorkspaceUpdated={() => loadWorkspaces(jwt)}
+                        />
+                      }
+                    />
+                    <Route path="/accept-invite" element={<AcceptInvitePage token={jwt} onColdResume={setColdResuming} />} />
+                  </Routes>
+                </main>
+              </div>
+            </div>
+          )
+        }
+      />
+    </Routes>
+  );
+}
