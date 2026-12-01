@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <EditText
+            android:id="@+id/apiUrlInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="API Base URL (https://...cloudfront.net)"
+            android:inputType="textUri" />
+
+        <EditText
+            android:id="@+id/workspaceIdInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Workspace ID (UUID)" />
+
+        <EditText
+            android:id="@+id/jwtInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Cognito JWT Token"
+            android:inputType="textPassword" />
+
+        <Button
+            android:id="@+id/registerDeviceBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Register FCM Device" />
+
+        <Button
+            android:id="@+id/refreshIncidentsBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Refresh Open Incidents" />
+
+        <TextView
+            android:id="@+id/statusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="8dp"
+            android:text="Ready" />
+
+        <LinearLayout
+            android:id="@+id/incidentContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+    </LinearLayout>
+</ScrollView>

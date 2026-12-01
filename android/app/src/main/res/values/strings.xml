@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">SHM Responder</string>
+    <string name="device_registered">FCM device token registered</string>
+</resources>
