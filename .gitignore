@@ -4,6 +4,7 @@ dist/
 
 # Build artifacts
 zips/
+*.tsbuildinfo
 
 # Environment & secrets
 .env
@@ -31,4 +32,12 @@ coverage/
 # Local planning docs
 PLAN.md
 docs/PLAN.md
+
+# Android local & Firebase credentials
+android/local.properties
+android/.gradle/
+android/app/build/
+android/app/google-services.json
+*firebase-adminsdk*.json
+*service-account*.json
 

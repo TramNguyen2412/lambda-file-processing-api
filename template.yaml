@@ -1,0 +1,2508 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Service Health & Incident Management Platform - Stack 3: Application (Phase A)
+  Cognito, HTTP API ($default), CloudFront (S3 REST + OAC + SPA Function),
+  CommonLayer, and Phase A Lambdas with per-function least-privilege IAM roles.
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Architectures: [x86_64]
+    MemorySize: 256
+    Timeout: 28
+    # NOTE: Never set VpcConfig in Globals.Function (PLAN.md §5, AGENT_RULES.md §3).
+    Environment:
+      Variables:
+        NODE_OPTIONS: --enable-source-maps
+        ENVIRONMENT: !Ref Environment
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Description: Private subnet IDs from shm-network stack
+  LambdaSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Lambda SG ID from shm-network stack
+  DBClusterEndpoint:
+    Type: String
+    Description: Aurora writer endpoint from shm-database stack
+  DBName:
+    Type: String
+    Default: service_health_monitor
+  DBSecretArn:
+    Type: String
+    Description: Aurora Secrets Manager ARN from shm-database stack
+  SesSenderEmail:
+    Type: String
+    Description: Verified SES sender email address in ap-southeast-2
+  FrontendOriginUrl:
+    Type: String
+    Default: ''
+    Description: Optional override for invitation email links (defaults to CloudFront domain)
+  SnsPlatformAppArn:
+    Type: String
+    Default: ''
+    Description: Optional SNS Platform Application ARN for Android FCM HTTP v1 push
+  BillingAlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email for AWS Budgets monthly cost alert and CloudWatch Ops alarms
+
+Resources:
+  # ============================================================
+  # 1. Cognito User Pool & App Client
+  # ============================================================
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub shm-users-${Environment}
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+        - Name: name
+          Required: false
+          Mutable: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub shm-spa-client-${Environment}
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  # ============================================================
+  # 2. HTTP API ($default stage + Access Logs without sensitive fields)
+  # ============================================================
+  HttpApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/shm-http-api-${Environment}
+      RetentionInDays: 14
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowMethods: [GET, POST, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Authorization, Content-Type, X-Correlation-Id]
+        AllowOrigins: ['*']
+      Auth:
+        Authorizers:
+          CognitoJwtAuth:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+                - !Ref UserPoolClient
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":$context.status,"latencyMs":$context.responseLatency,"integrationError":"$context.integrationErrorMessage"}'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      RouteSettings:
+        "GET /api/public/status/{slug}":
+          ThrottlingBurstLimit: 20
+          ThrottlingRateLimit: 10
+
+  # ============================================================
+  # 3. Frontend S3 Bucket (Private) + OAC + CloudFront SPA Function
+  # ============================================================
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub shm-frontend-${Environment}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub shm-frontend-oac-${Environment}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SpaRewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub shm-spa-rewrite-${Environment}
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Rewrite extensionless React SPA routes to /index.html on S3 origin only
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+          if (!uri.startsWith('/api/') && !uri.includes('.')) {
+            request.uri = '/index.html';
+          }
+          return request;
+        }
+
+  FrontendResponseHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub shm-security-headers-${Environment}
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: !Sub "default-src 'self'; connect-src 'self' https://*.execute-api.${AWS::Region}.amazonaws.com wss://*.execute-api.${AWS::Region}.amazonaws.com https://cognito-idp.${AWS::Region}.amazonaws.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+            Override: true
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2
+        Origins:
+          - Id: S3FrontendOrigin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !Ref FrontendOAC
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: HttpApiOrigin
+            DomainName: !Sub ${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: S3FrontendOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed-CachingOptimized
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref FrontendResponseHeadersPolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt SpaRewriteFunction.FunctionARN
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: HttpApiOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            # Managed-CachingDisabled
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            # Managed-AllViewerExceptHostHeader
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOACRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${FrontendBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}
+
+  # ============================================================
+  # 4. Shared Lambda Layer
+  # ============================================================
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub shm-common-layer-${Environment}
+      Description: Shared pg helper, structured logger, response builder, auth & RBAC
+      ContentUri: backend/dist-layer/
+      CompatibleRuntimes: [nodejs24.x]
+    Metadata:
+      BuildMethod: nodejs24.x
+
+  # ============================================================
+  # 5. Least-Privilege IAM Roles & Lambda Functions (Phase A)
+  # ============================================================
+  HealthFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  HealthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-health-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/health.handler
+      MemorySize: 128
+      Timeout: 10
+      Role: !GetAtt HealthFunctionRole.Arn
+      Layers: [!Ref CommonLayer]
+      Events:
+        GetHealth:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/health
+            Method: GET
+
+  InfoFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  InfoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-info-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/info.handler
+      MemorySize: 128
+      Timeout: 10
+      Role: !GetAtt InfoFunctionRole.Arn
+      Layers: [!Ref CommonLayer]
+      Events:
+        GetInfo:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/info
+            Method: GET
+
+  WorkspaceApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  WorkspaceApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-workspace-api-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/workspaceApi.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 3
+      Role: !GetAtt WorkspaceApiRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+      Events:
+        ListWorkspaces:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateWorkspace:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        DeleteWorkspace:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ToggleStatusPage:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/status-page
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListMembers:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/members
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        UpdateMemberRole:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/members/{userId}
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoJwtAuth
+        RemoveMember:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/members/{userId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
+        TransferOwnership:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/transfer-ownership
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+
+  InvitationHandlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecretAndSendInviteEmail
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource:
+                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesSenderEmail}
+                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${SesConfigurationSet}
+
+  InvitationHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-invitation-handler-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/invitationHandler.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt InvitationHandlerRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+          SES_SENDER_EMAIL: !Ref SesSenderEmail
+          SES_CONFIGURATION_SET: !Ref SesConfigurationSet
+          APP_BASE_URL: !Ref FrontendOriginUrl
+      Events:
+        CreateInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/invite
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListInvites:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/invitations
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ResendInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/invitations/{invitationId}/resend
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        AcceptInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/invitations/accept
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+
+  # ============================================================
+  # 6. Phase B Messaging (SQS + DLQs & SNS Domain Events)
+  # ============================================================
+  HealthCheckDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-health-check-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  HealthCheckQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-health-check-queue-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt HealthCheckDLQ.Arn
+        maxReceiveCount: 3
+
+  AuditDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-audit-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  AuditQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-audit-q-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AuditDLQ.Arn
+        maxReceiveCount: 3
+
+  SummaryDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-summary-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  SummaryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-summary-q-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SummaryDLQ.Arn
+        maxReceiveCount: 3
+
+  DomainEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub shm-domain-events-${Environment}
+
+  AuditQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AuditQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AuditQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref DomainEventsTopic
+
+  SummaryQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref SummaryQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SummaryQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref DomainEventsTopic
+
+  AuditSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DomainEventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt AuditQueue.Arn
+
+  SummarySubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DomainEventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SummaryQueue.Arn
+      FilterPolicy:
+        event_type: [MONITOR_STATUS_CHANGED]
+
+  # ============================================================
+  # 7. Phase B Least-Privilege Roles & Lambda Functions
+  # ============================================================
+  MonitorApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  MonitorApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-monitor-api-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/monitorApi.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 3
+      Role: !GetAtt MonitorApiRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+      Events:
+        ListServices:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/services
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateService:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/services
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        DeleteService:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/services/{serviceId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
+        UpdateServicePublic:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/services/{serviceId}
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListMonitors:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/monitors
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateMonitor:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/monitors
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        DeleteMonitor:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/monitors/{monitorId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
+        PauseMonitor:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/monitors/{monitorId}/pause
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ResumeMonitor:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/monitors/{monitorId}/resume
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListMonitorChecks:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/monitors/{monitorId}/checks
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListMaintenanceWindows:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/maintenance-windows
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateMaintenanceWindow:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/maintenance-windows
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        DeleteMaintenanceWindow:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/maintenance-windows/{windowId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
+
+  HealthCheckDispatcherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecretAndEnqueueChecks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt HealthCheckQueue.Arn
+
+  HealthCheckDispatcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-health-check-dispatcher-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/healthCheckDispatcher.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt HealthCheckDispatcherRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+          HEALTH_CHECK_QUEUE_URL: !Ref HealthCheckQueue
+      Events:
+        DispatchSchedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 minute)
+
+  HealthCheckWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecretAndConsumeHealthChecks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt HealthCheckQueue.Arn
+
+  HealthCheckWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-health-check-worker-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/healthCheckWorker.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 5
+      Role: !GetAtt HealthCheckWorkerRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+      Events:
+        CheckQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt HealthCheckQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  OutboxPublisherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecretAndPublishDomainEvents
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref DomainEventsTopic
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource:
+                  - !GetAtt WsDeliveryQueue.Arn
+                  - !GetAtt EmailDeliveryQueue.Arn
+                  - !GetAtt PushDeliveryQueue.Arn
+
+  OutboxPublisherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-outbox-publisher-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/outboxPublisher.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt OutboxPublisherRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+          DOMAIN_EVENTS_TOPIC_ARN: !Ref DomainEventsTopic
+          WS_DELIVERY_QUEUE_URL: !Ref WsDeliveryQueue
+          EMAIL_DELIVERY_QUEUE_URL: !Ref EmailDeliveryQueue
+          PUSH_DELIVERY_QUEUE_URL: !Ref PushDeliveryQueue
+      Events:
+        OutboxSchedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 minute)
+
+  AuditConsumerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecretAndConsumeAuditQueue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt AuditQueue.Arn
+
+  AuditConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-audit-consumer-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/auditConsumer.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt AuditConsumerRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+      Events:
+        AuditQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AuditQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  SummaryConsumerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecretAndConsumeSummaryQueue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt SummaryQueue.Arn
+
+  SummaryConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-summary-consumer-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/summaryConsumer.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt SummaryConsumerRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+      Events:
+        SummaryQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SummaryQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # ============================================================
+  # 8. Phase C Messaging (Delivery Outbox + Channel Queues + Bounce)
+  # ============================================================
+  NotifIngestDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-notif-ingest-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  NotifIngestQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-notif-ingest-q-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotifIngestDLQ.Arn
+        maxReceiveCount: 3
+
+  NotifIngestQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref NotifIngestQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotifIngestQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref DomainEventsTopic
+
+  NotifIngestSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DomainEventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt NotifIngestQueue.Arn
+
+  WsDeliveryDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-ws-delivery-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  WsDeliveryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-ws-delivery-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt WsDeliveryDLQ.Arn
+        maxReceiveCount: 3
+
+  EmailDeliveryDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-email-delivery-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  EmailDeliveryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-email-delivery-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EmailDeliveryDLQ.Arn
+        maxReceiveCount: 3
+
+  PushDeliveryDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-push-delivery-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  PushDeliveryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-push-delivery-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PushDeliveryDLQ.Arn
+        maxReceiveCount: 3
+
+  SesBounceDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-ses-bounce-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  SesBounceQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-ses-bounce-q-${Environment}
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SesBounceDLQ.Arn
+        maxReceiveCount: 3
+
+  SesBounceTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub shm-ses-bounce-topic-${Environment}
+
+  SesBounceTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref SesBounceTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref SesBounceTopic
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+  SesBounceQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref SesBounceQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SesBounceQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref SesBounceTopic
+
+  SesBounceSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref SesBounceTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SesBounceQueue.Arn
+
+  SesConfigurationSet:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: !Sub shm-ses-config-${Environment}
+
+  SesBounceEventDestination:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Properties:
+      ConfigurationSetName: !Ref SesConfigurationSet
+      EventDestination:
+        Name: BounceAndComplaintToSns
+        Enabled: true
+        MatchingEventTypes: [bounce, complaint]
+        SnsDestination:
+          TopicARN: !Ref SesBounceTopic
+
+  # ============================================================
+  # 9. Phase C WebSocket API (Ticket-based $connect REQUEST Auth)
+  # ============================================================
+  WebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub shm-ws-api-${Environment}
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: $request.body.action
+
+  WebSocketStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref WebSocketApi
+      StageName: !Ref Environment
+      AutoDeploy: true
+      DefaultRouteSettings:
+        DataTraceEnabled: false
+
+  WebSocketAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref WebSocketApi
+      AuthorizerType: REQUEST
+      AuthorizerUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsAuthorizerFunction.Arn}/invocations
+      IdentitySource:
+        - route.request.querystring.ticket
+      Name: WsTicketAuthorizer
+
+  WsConnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsConnectFunction.Arn}/invocations
+
+  WsDisconnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsDisconnectFunction.Arn}/invocations
+
+  WsConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: $connect
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref WebSocketAuthorizer
+      Target: !Sub integrations/${WsConnectIntegration}
+
+  WsDisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: $disconnect
+      Target: !Sub integrations/${WsDisconnectIntegration}
+
+  WsAuthorizerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WsAuthorizerFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/authorizers/${WebSocketAuthorizer}
+
+  WsConnectInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WsConnectFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*/$connect
+
+  WsDisconnectInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WsDisconnectFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*/$disconnect
+
+  # ============================================================
+  # 10. Phase C Least-Privilege Roles & Lambda Functions
+  # ============================================================
+  IncidentApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  IncidentApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-incident-api-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/incidentApi.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 3
+      Role: !GetAtt IncidentApiRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+      Events:
+        ListIncidents:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateIncident:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        GetIncident:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents/{incidentId}
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        AckIncident:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents/{incidentId}/acknowledge
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        StatusIncident:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents/{incidentId}/status
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoJwtAuth
+        AssignIncident:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents/{incidentId}/assign
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CommentIncident:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents/{incidentId}/comments
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        PublicUpdateIncident:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/incidents/{incidentId}/public-update
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListEscalationPolicies:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/escalation-policies
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateEscalationPolicy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/escalation-policies
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+
+  MaintenanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  MaintenanceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-maintenance-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/maintenance.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt MaintenanceRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+      Events:
+        EscalationSweep:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(5 minutes)
+
+  TicketGeneratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  TicketGeneratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-ticket-generator-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/ticketGenerator.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt TicketGeneratorRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+      Events:
+        IssueTicket:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/ws/ticket
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+
+  WsAuthorizerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  WsAuthorizerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-ws-authorizer-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/wsAuthorizer.handler
+      MemorySize: 256
+      Timeout: 20
+      ReservedConcurrentExecutions: 5
+      Role: !GetAtt WsAuthorizerRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '15000'
+
+  WsConnectRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  WsConnectFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-ws-connect-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/wsConnect.handler
+      MemorySize: 256
+      Timeout: 10
+      ReservedConcurrentExecutions: 5
+      Role: !GetAtt WsConnectRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '8000'
+
+  WsDisconnectRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  WsDisconnectFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-ws-disconnect-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/wsDisconnect.handler
+      MemorySize: 256
+      Timeout: 10
+      ReservedConcurrentExecutions: 5
+      Role: !GetAtt WsDisconnectRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '8000'
+
+  NotificationPersisterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: NotifPersisterPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt NotifIngestQueue.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource:
+                  - !GetAtt WsDeliveryQueue.Arn
+                  - !GetAtt EmailDeliveryQueue.Arn
+                  - !GetAtt PushDeliveryQueue.Arn
+
+  NotificationPersisterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-notif-persister-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/notificationPersister.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt NotificationPersisterRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+          WS_DELIVERY_QUEUE_URL: !Ref WsDeliveryQueue
+          EMAIL_DELIVERY_QUEUE_URL: !Ref EmailDeliveryQueue
+          PUSH_DELIVERY_QUEUE_URL: !Ref PushDeliveryQueue
+      Events:
+        IngestEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotifIngestQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  WsBroadcasterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: WsBroadcasterPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt WsDeliveryQueue.Arn
+              - Effect: Allow
+                Action: execute-api:ManageConnections
+                Resource: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/${Environment}/POST/@connections/*
+
+  WsBroadcasterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-ws-broadcaster-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/wsBroadcaster.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt WsBroadcasterRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+          WS_MANAGEMENT_ENDPOINT: !Sub https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+      Events:
+        WsDeliveryEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt WsDeliveryQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  EmailSenderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: EmailSenderPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt EmailDeliveryQueue.Arn
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource:
+                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesSenderEmail}
+                  - !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${SesConfigurationSet}
+
+  EmailSenderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-email-sender-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/emailSender.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt EmailSenderRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+          SES_SENDER_EMAIL: !Ref SesSenderEmail
+          SES_CONFIGURATION_SET: !Ref SesConfigurationSet
+      Events:
+        EmailDeliveryEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt EmailDeliveryQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  PushSenderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: PushSenderPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt PushDeliveryQueue.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/GCM/*
+
+  PushSenderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-push-sender-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/pushSender.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt PushSenderRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+      Events:
+        PushDeliveryEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PushDeliveryQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  NotificationApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: NotificationApiPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: sns:CreatePlatformEndpoint
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/GCM/*
+
+  NotificationApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-notification-api-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/notificationApi.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt NotificationApiRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+          SNS_PLATFORM_APP_ARN: !Ref SnsPlatformAppArn
+      Events:
+        ListNotifications:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/notifications
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        MarkNotificationRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/notifications/{notificationId}/read
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        GetNotifPrefs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/notification-preferences
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        PutNotifPrefs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/notification-preferences
+            Method: PUT
+            Auth:
+              Authorizer: CognitoJwtAuth
+        RegisterDevice:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/devices/register
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+
+  BounceHandlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: BounceHandlerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt SesBounceQueue.Arn
+
+  BounceHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-bounce-handler-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/bounceHandler.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt BounceHandlerRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+      Events:
+        SesBounceEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SesBounceQueue.Arn
+            BatchSize: 10
+
+  # ============================================================
+  # 11. Phase D Resources (Public Status Page, Reports S3 + SQS)
+  # ============================================================
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub shm-reports-${Environment}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireReportsAfter30Days
+            Prefix: reports/
+            Status: Enabled
+            ExpirationInDays: 30
+
+  ReportDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-report-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  ReportQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub shm-report-queue-${Environment}
+      VisibilityTimeout: 720
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ReportDLQ.Arn
+        maxReceiveCount: 3
+
+  StatusPageApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+
+  StatusPageApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-status-page-api-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/statusPageApi.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 5
+      Role: !GetAtt StatusPageApiRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+      Events:
+        GetPublicStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/public/status/{slug}
+            Method: GET
+
+  ReportApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReportApiPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt ReportQueue.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${ReportsBucket.Arn}/*
+
+  ReportApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-report-api-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/reportApi.handler
+      MemorySize: 256
+      Timeout: 28
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt ReportApiRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '1'
+          PG_CONNECT_TIMEOUT_MS: '22000'
+          REPORT_QUEUE_URL: !Ref ReportQueue
+          REPORTS_BUCKET_NAME: !Ref ReportsBucket
+      Events:
+        GetMetrics:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/reports/metrics
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListReports:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/reports
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/reports
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        DownloadReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/reports/{reportId}/download
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        ListSchedules:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/report-schedules
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        CreateSchedule:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/report-schedules
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
+        DeleteSchedule:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/report-schedules/{scheduleId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
+
+  ReportGeneratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ReportGeneratorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBSecretArn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt ReportQueue.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ReportsBucket.Arn}/*
+
+  ReportGeneratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub shm-report-generator-${Environment}
+      CodeUri: backend/dist/
+      Handler: handlers/reportGenerator.handler
+      MemorySize: 512
+      Timeout: 120
+      EphemeralStorage:
+        Size: 512
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt ReportGeneratorRole.Arn
+      Layers: [!Ref CommonLayer]
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_HOST: !Ref DBClusterEndpoint
+          DB_NAME: !Ref DBName
+          DB_SECRET_ARN: !Ref DBSecretArn
+          PG_POOL_MAX: '2'
+          PG_CONNECT_TIMEOUT_MS: '45000'
+          REPORT_QUEUE_URL: !Ref ReportQueue
+          REPORTS_BUCKET_NAME: !Ref ReportsBucket
+      Events:
+        ReportQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ReportQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+        ReportScheduleSweep:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(5 minutes)
+            Input: '{"mode":"schedule"}'
+
+  # ============================================================
+  # 12. Phase E Observability (CloudWatch Dashboard, Alarms & Budget)
+  # ============================================================
+  OpsAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub shm-ops-alerts-${Environment}
+
+  OpsAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasBillingAlertEmail
+    Properties:
+      TopicArn: !Ref OpsAlertsTopic
+      Protocol: email
+      Endpoint: !Ref BillingAlertEmail
+
+  HealthCheckDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub shm-health-check-dlq-${Environment}
+      AlarmDescription: Messages present in HealthCheckDLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt HealthCheckDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  NotifIngestDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub shm-notif-ingest-dlq-${Environment}
+      AlarmDescription: Messages present in NotifIngestDLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt NotifIngestDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  ReportDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub shm-report-dlq-${Environment}
+      AlarmDescription: Messages present in ReportDLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt ReportDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  HealthCheckWorkerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub shm-health-worker-errors-${Environment}
+      AlarmDescription: Lambda errors in health-check-worker
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref HealthCheckWorkerFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  AuroraConnectionsHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub shm-aurora-connections-high-${Environment}
+      AlarmDescription: Aurora DatabaseConnections exceeded 80
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value: !Sub shm-aurora-${Environment}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  ShmOperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub SHM-Operations-${Environment}
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda Errors & Throttles",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/Lambda", "Errors", "FunctionName", "${HealthCheckWorkerFunction}"],
+                  [".", "Throttles", ".", "."],
+                  [".", "Errors", ".", "${IncidentApiFunction}"],
+                  [".", "Errors", ".", "${ReportGeneratorFunction}"]
+                ],
+                "stat": "Sum",
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "SQS Queue Age & DLQ Depth",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "${HealthCheckQueue.QueueName}"],
+                  [".", ".", ".", "${ReportQueue.QueueName}"],
+                  [".", "ApproximateNumberOfMessagesVisible", ".", "${HealthCheckDLQ.QueueName}"],
+                  [".", ".", ".", "${NotifIngestDLQ.QueueName}"],
+                  [".", ".", ".", "${ReportDLQ.QueueName}"]
+                ],
+                "stat": "Maximum",
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Aurora Serverless v2 Connections & ACU",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/RDS", "DatabaseConnections", "DBClusterIdentifier", "shm-aurora-${Environment}"],
+                  [".", "ServerlessDatabaseCapacity", ".", "."]
+                ],
+                "stat": "Maximum",
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "SHM Custom EMF Metrics (Latency & Reports)",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["SHM/Platform", "HealthCheckLatencyMs", "Environment", "${Environment}", { "stat": "p95" }],
+                  [".", "HealthCheckFailures", ".", ".", { "stat": "Sum" }],
+                  [".", "ReportsGenerated", ".", ".", "Format", "csv", { "stat": "Sum" }]
+                ],
+                "period": 300
+              }
+            }
+          ]
+        }
+
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBillingAlertEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub shm-monthly-budget-${Environment}
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 15
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BillingAlertEmail
+
+Conditions:
+  HasBillingAlertEmail: !Not [!Equals [!Ref BillingAlertEmail, '']]
+
+Outputs:
+  CloudFrontUrl:
+    Value: !Sub https://${CloudFrontDistribution.DomainName}
+  HttpApiUrl:
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  WebSocketUrl:
+    Value: !Sub wss://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+  ReportsBucketName:
+    Value: !Ref ReportsBucket

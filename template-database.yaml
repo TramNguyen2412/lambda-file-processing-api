@@ -1,0 +1,51 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Service Health & Incident Management Platform - Stack 2: Database Prerequisites (shm-database)
+  Private DBSubnetGroup and retained FCM Secrets Manager secret.
+  Note: On AWS Free Plan accounts, the Aurora PostgreSQL Express Configuration cluster
+  (with --enable-vpc-networking and --no-enable-internet-access-gateway) is provisioned
+  via AWS RDS CLI after Stack 2 deploys DBSubnetGroup, because CloudFormation
+  AWS::RDS::DBCluster in ap-southeast-2 does not yet expose EnableVPCNetworking.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two private subnet IDs from shm-network stack
+  AuroraSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Aurora security group ID from shm-network stack
+  DBName:
+    Type: String
+    Default: service_health_monitor
+
+Resources:
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for SHM Aurora PostgreSQL cluster
+      SubnetIds: !Ref PrivateSubnetIds
+      DBSubnetGroupName: !Sub shm-aurora-subnets-${Environment}
+
+  FcmServiceAccountSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub shm/${Environment}/fcm-service-account
+      Description: Placeholder for Firebase Cloud Messaging HTTP v1 service account JSON (populated before live push test)
+      SecretString: '{"type":"service_account","project_id":"placeholder"}'
+
+Outputs:
+  DBSubnetGroupName:
+    Value: !Ref DBSubnetGroup
+  AuroraSecurityGroupId:
+    Value: !Ref AuroraSecurityGroupId
+  AuroraDBName:
+    Value: !Ref DBName
+  FcmSecretArn:
+    Value: !Ref FcmServiceAccountSecret
