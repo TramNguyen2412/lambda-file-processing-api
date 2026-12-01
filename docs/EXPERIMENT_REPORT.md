@@ -797,3 +797,177 @@ flowchart LR
 * **Kết quả kiểm chứng:** Toàn bộ 6 giai đoạn đã triển khai và xác minh end-to-end trên AWS (`ap-southeast-2`) kèm 6 bộ test cục bộ (`test:local` 4/4, `test:phase2` 8/8, `test:phase3` 5/5, `test:phase4` 5/5, `test:phase5` 4/4, `test:phase6` 6/6).
 * **Phạm vi kiểm chứng cục bộ:** Một số kịch bản biên (concurrent duplicate S3 invoke, transient retry 3 lần vào DLQ, `summary-consumer` reserved concurrency `0`, stuck job `> 1h` trên RDS, và Layer v1 → v2 live upgrade) được kiểm chứng bằng local mock test suite thay vì tạo lỗi/tải nhân tạo trực tiếp trên RDS/AWS.
 * **Trade-off chi phí & bảo mật:** Dùng chung `lambda-file-api-execution-role` cho các Lambdas (tối giản cho mục đích học tập, khác với strict per-function role trong production) và đặt RDS/Redis trong Private Subnet dùng 3 VPC Interface Endpoints (Secrets Manager, SQS, SNS) + S3 Gateway Endpoint thay cho NAT Gateway hoặc RDS Proxy.
+
+
+---
+
+## 9. Service Health & Incident Management Platform — Phase A (Foundation)
+
+> **Trạng thái Phase A:** **Locally verified (code, templates, SQL & unit tests); AWS deployment & live verification Blocked** (chưa có SAM CLI trên máy và AWS CLI credentials hiện hết hạn `InvalidClientTokenId`; chưa có phê duyệt deploy tài nguyên trả phí).
+
+### 9.1. Thành phần đã hoàn thiện cục bộ
+- **3 SAM/CloudFormation Templates:**
+  - `template-network.yaml` (`shm-network-{env}`): VPC `10.0.0.0/16`, 1 Public Subnet, conditional Single-AZ NAT Gateway (`EnableNatGateway`), 2 Private Subnets, S3 Gateway Endpoint, Security Groups (`sg-lambda`, `sg-aurora`, `sg-redis`).
+  - `template-database.yaml` (`shm-database-{env}`): Aurora PostgreSQL Serverless v2 (`0–2 ACU`, `SecondsUntilAutoPause: 300`, parameterized `AuroraEngineVersion`), 1 Writer `db.serverless`, `DeletionPolicy: Retain` & `UpdateReplacePolicy: Retain` trên Cluster, Writer Instance, và `shm/{env}/db-credentials`.
+  - `template.yaml` (`service-health-monitor-{env}`): Cognito User Pool & SPA Client, HTTP API (`$default`, JWT authorizer, access logs), Private S3 + OAC + CloudFront Function SPA rewrite (`/index.html` trên `/*`, không mask `/api/*`), `CommonLayer`, và 4 Lambdas (`health`, `info`, `workspace-api`, `invitation-handler`) với per-function least-privilege IAM roles (không đặt `VpcConfig` ở `Globals.Function`).
+- **Database Migration (`sql/shm/001_phase_a_foundation.sql`):** Tạo bảng `users`, `workspaces`, `workspace_members`, `invitations` (kèm `idx_invitations_pending` và `ON DELETE SET NULL` trên `accepted_by`).
+- **Backend TypeScript (`backend/`):** Triển khai `pgHelper.ts`, `logger.ts` (ẩn trường nhạy cảm), `responseBuilder.ts`, `auth.ts` (`ensureUser`, `owner/admin/responder/viewer` RBAC), `health.ts`, `info.ts`, `workspaceApi.ts` (tạo workspace & transfer ownership trong 1 ACID TX), `invitationHandler.ts` (`sha256` token_hash, gửi SES đồng bộ, hủy invite khi SES lỗi, accept `FOR UPDATE`).
+- **Frontend React 18 + Vite (`frontend/`):** Login/SignUp/Confirm UI (Cognito), Workspace switcher/CRUD, Member/Role management, Transfer ownership, Invitation form, `/accept-invite`, `/status/:slug` SPA route placeholder, và banner tự động retry khi Aurora cold-resume (`503/504`).
+
+### 9.2. Phân loại Kết quả Kiểm chứng
+| Hạng mục | Trạng thái | Bằng chứng |
+|---|---|---|
+| Backend SAM packaging & unit tests (`npm --prefix backend run build && npm --prefix backend test`) | **Locally verified** | `prepare-sam.mjs` tạo `backend/dist/` + `backend/dist-layer/`; `tsc` pass; 3/3 tests trong `backend/tests/phaseA.test.ts` PASS |
+| Frontend TypeScript & Vite production build (`npm --prefix frontend run build`) | **Locally verified** | `tsc -b` + `vite build` pass (`104 modules`, `dist/index.html` + bundle `266.36 kB`) |
+| Legacy Phase 1–6 TypeScript check (`npm run build:check`) | **Locally verified** | `tsc --noEmit` exit code `0` (zero regressions) |
+| `sam validate --lint` & `sam build --template-file template.yaml` (WSL + `nvm` Node 24) | **Locally verified** | `template.yaml` valid; `.aws-sam/build/CommonLayer/nodejs/node_modules/` chứa `pg`, `@aws-sdk/client-secrets-manager`, `@aws-sdk/client-ses`; các function artifacts sạch `handlers/*.js` |
+| Verify Aurora `0 ACU` minor version, `max_connections` & Deploy 3 stacks lên `ap-southeast-2` | **Planned** | Chờ xác nhận phê duyệt chi phí & lệnh deploy của user |
+
+
+---
+
+## 10. Service Health & Incident Management Platform — Phase B (Monitoring, SSRF & Outbox)
+
+> **Trạng thái Phase B:** **Locally verified (code, SAM templates, SQL & unit tests); AWS deployment & live integration tests Planned** (chờ phê duyệt triển khai lên `ap-southeast-2`).
+
+### 10.1. Quyết định Kiến trúc & Dịch vụ AWS (Learning-First)
+1. **Shared EventBridge Scheduler (`rate(1 minute)`) cho `health-check-dispatcher` & `outbox-publisher`:**
+   - Giải quyết bài toán lập lịch cho hàng chục monitor/outbox events mà không cần tạo EventBridge schedule riêng cho từng monitor.
+   - Luồng dữ liệu: `ScheduleV2 (1m)` → `FOR UPDATE SKIP LOCKED` claim batch → `dispatch_lease_token` / `lease_token` → SQS / SNS.
+   - Trade-off: Độ phân giải tối thiểu 1 phút (phù hợp `interval_seconds IN (60,180,300,600,900)`), chi phí ước tính thấp ở quy mô thực tập (~43,200 invocations/tháng/schedule).
+2. **Amazon SQS + DLQ (`shm-health-check-queue`, `shm-audit-q`, `shm-summary-q`):**
+   - Tách pha lập lịch khỏi pha thực thi outbound HTTP/HTTPS probes và consumer DB writes, giới hạn burst bằng `ReservedConcurrentExecutions` (`health-check-worker: 10`, `audit-consumer: 5`, `summary-consumer: 5`), và cô lập lỗi lặp lại vào DLQ (`maxReceiveCount = 3`).
+   - SQS Standard cung cấp **at-least-once**, nên `health-check-worker` fence bằng `dispatch_lease_token` còn `audit-consumer` / `summary-consumer` deduplicate bằng `consumer_processed_events`.
+3. **Amazon SNS (`shm-domain-events`) + Filter Policy:**
+   - Fan-out sự kiện đã commit từ `outbox-publisher` tới các consumer độc lập (`audit-consumer` nhận tất cả; `summary-consumer` lọc `event_type = MONITOR_STATUS_CHANGED`), sẵn sàng gắn thêm `notification-persister` ở Phase C mà không sửa producer.
+
+### 10.2. Thành phần đã triển khai cục bộ
+- **SQL Migration (`sql/shm/002_phase_b_monitoring.sql`):** `services`, `monitors` (kèm `UNIQUE(workspace_id, monitor_id)`, composite FK `(workspace_id, service_id)`, `dispatch_lease_token`, `cooldown_until`), `health_check_results` (composite FK `(workspace_id, monitor_id)`), `maintenance_windows`, `outbox`, `audit_logs` (`ON DELETE SET NULL`), `daily_service_summaries`, `consumer_processed_events`.
+- **SSRF Validator & Prober (`backend/src/layer/ssrfValidator.ts`):** Chặn scheme ngoài `http/https`, URL credentials, port ngoài `80/443/8080/8443`, loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`), RFC1918, IMDS (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`); pin IP đã resolve, tắt auto-redirect mặc định (hoặc re-validate tối đa 3 hops), cap response body `64 KB`, timeout `<= 15s`.
+- **Backend Handlers (`backend/src/handlers/`):** `monitorApi.ts` (Services/Monitors/Maintenance CRUD + quota 50 monitors/workspace), `healthCheckDispatcher.ts` (kèm SQS `SendMessageBatch` compensation), `healthCheckWorker.ts` (`dispatch_lease_token` fencing, maintenance counter reset, cooldown anti-flapping), `outboxPublisher.ts`, `auditConsumer.ts`, `summaryConsumer.ts`.
+- **SAM Template (`template.yaml`):** Thêm 3 SQS queues + 3 DLQs, SNS `DomainEventsTopic`, subscriptions, và 6 VPC Lambdas với per-function least-privilege IAM roles.
+- **Frontend (`frontend/src/components/MonitoringPanel.tsx`):** Quản lý Services, Monitors (pause/resume), Check History + biểu đồ latency SVG, và Maintenance Windows.
+
+### 10.3. Phân loại Kết quả Kiểm chứng
+| Hạng mục | Trạng thái | Bằng chứng |
+|---|---|---|
+| Backend SAM build & unit tests (`npm --prefix backend run build && npm --prefix backend test`) | **Locally verified** | **8/8 tests PASS** (3 Phase A + 5 Phase B: SSRF, `monitorApi`, dispatcher compensation, worker lease/maintenance/cooldown, outbox + consumers idempotency) |
+| Frontend TypeScript & Vite build (`npm --prefix frontend run build`) | **Locally verified** | `tsc -b` + `vite build` pass (`105 modules`, `dist/assets/index-DRYRjDfO.js 273.65 kB`) |
+| Legacy Phase 1–6 TypeScript check (`npm run build:check`) | **Locally verified** | `tsc --noEmit` exit code `0` |
+| `sam validate --lint` & `sam build --template-file template.yaml` (WSL + `nvm` Node 24) | **Locally verified** | `template.yaml` valid; `.aws-sam/build` build thành công `CommonLayer` (gồm `pg`, `secrets-manager`, `ses`, `sns`, `sqs`) và toàn bộ 10 functions |
+| Live AWS deploy & integration tests (`ap-southeast-2`) | **Planned** | Chưa deploy theo ràng buộc chỉ triển khai local |
+
+
+---
+
+## 11. Service Health & Incident Management Platform — Phase C (Incidents, WebSocket & Multi-Channel Notifications)
+
+> **Trạng thái Phase C:** **Locally verified (backend, frontend, SQL, SAM validation & SAM build); AWS live integration & Android Gradle build Planned/Not yet executed locally** (chưa deploy lên `ap-southeast-2` theo ràng buộc chỉ triển khai local).
+
+### 11.1. Thành phần đã triển khai cục bộ
+- **Database Migration (`sql/shm/003_phase_c_incidents_notifications.sql`):** `escalation_policies`, `incidents` (`idx_incidents_open_monitor`, `idx_incidents_escalation`), `incident_monitors`, `incident_assignments`, `incident_events`, `incident_comments`, `notifications` (`UNIQUE(user_id, source_event_id)`), `notification_deliveries` (`UNIQUE(notification_id, channel)`, `lease_token`, `locked_at`), `notification_preferences`, `device_tokens`, `ws_connections`, `ws_tickets`.
+- **Incident Lifecycle & Escalation (`backend/src/handlers/`):**
+  - Mở rộng `healthCheckWorker.ts`: tự động tạo `auto` incident (`ON CONFLICT DO NOTHING` với `idx_incidents_open_monitor`) khi monitor chuyển `'down'`, và tự động resolve khi tất cả `incident_monitors` đã `'up'` (`auto_resolve_on_recovery = TRUE`).
+  - `incidentApi.ts`: CRUD incidents, acknowledge, status transitions (`resolved` là terminal → `409 Conflict` nếu reopen), assign responder, comments + `@mention`, public updates, escalation policies.
+  - `maintenance.ts` (`rate(5 minutes)`): escalation sweep bỏ qua maintenance window đang `suppress_alerts = TRUE`, kèm dọn `ws_tickets` hết hạn.
+- **WebSocket & Durable Delivery Outbox:**
+  - `ticketGenerator.ts` (`POST /api/ws/ticket` 30s single-use), `wsAuthorizer.ts` (`Timeout: 20s`, `connectionTimeoutMillis: 15000`, atomic `UPDATE ... RETURNING user_id`, minimal `{ userId }` context), `wsConnect.ts` (`Timeout: 10s`), `wsDisconnect.ts`.
+  - `notificationPersister.ts` (lưu `notifications` + `'pending'` `notification_deliveries` trong 1 ACID TX + fast-path enqueue), mở rộng `outboxPublisher.ts` (1m sweep phục hồi delivery bị kẹt), `wsBroadcaster.ts` (xóa `410 GoneException`), `emailSender.ts` (bỏ qua `email_bounced = TRUE`), `pushSender.ts` (FCM HTTP v1 qua SNS Mobile Push + deactivate token khi `UNREGISTERED`), `notificationApi.ts`, `bounceHandler.ts`.
+- **SAM Templates (`template-database.yaml`, `template.yaml`):** Thêm `FcmServiceAccountSecret` (`Retain`), `WebSocketApi`, 5 SQS queues + 5 DLQs, và toàn bộ 12 Phase C Lambdas với per-function least-privilege IAM roles.
+- **Frontend (`frontend/src/components/`):** `IncidentPanel.tsx` và `NotificationCenter.tsx` (kết nối WS qua ticket + REST catch-up + channel toggles).
+- **Minimal Android Companion App (`android/`):** Kotlin project tối giản (Login/JWT, `POST /api/devices/register`, `ShmFirebaseMessagingService` phân biệt visible vs best-effort silent push, danh sách open incidents + Acknowledge / Resolve, kèm `ShmPayloadParserTest.kt`).
+
+### 11.2. Phân loại Kết quả Kiểm chứng
+| Hạng mục | Trạng thái | Bằng chứng |
+|---|---|---|
+| Backend SAM build & unit tests (`npm --prefix backend run build && npm --prefix backend test`) | **Locally verified** | **12/12 tests PASS** (3 Phase A + 5 Phase B + 4 Phase C) |
+| Frontend TypeScript & Vite build (`npm --prefix frontend run build`) | **Locally verified** | `tsc -b` + `vite build` pass (`107 modules`, `dist/assets/index-BhwYmRuT.js 284.52 kB`) |
+| Legacy Phase 1–6 TypeScript check (`npm run build:check`) | **Locally verified** | `tsc --noEmit` exit code `0` |
+| `sam validate --lint` (`template-database.yaml`, `template.yaml`) & `sam build --template-file template.yaml` | **Locally verified** | Valid SAM templates; `.aws-sam/build` đóng gói `CommonLayer` (gồm `@aws-sdk/client-apigatewaymanagementapi`) và 22 functions |
+| Android companion app (`android/`) | **Code written / Not compiled locally** | Thiếu Gradle wrapper (`gradlew`) & `google-services.json` trong local repo; chưa chạy Gradle build/test |
+| Live AWS WebSocket `$connect`, SES email, SNS→FCM push & Aurora auto-pause integration | **Planned** | Chưa deploy lên AWS (`ap-southeast-2`) |
+
+
+---
+
+## 12. Service Health & Incident Management Platform — Phase D (Public Status Page & Reliability Reports)
+
+> **Trạng thái Phase D:** **Locally verified (backend, frontend, SQL, SAM validation & SAM build); AWS live integration tests Planned** (chưa deploy lên `ap-southeast-2` theo ràng buộc chỉ triển khai local).
+
+### 12.1. Thành phần đã triển khai cục bộ
+- **Database Migration (`sql/shm/004_phase_d_reports.sql`):**
+  - Thêm partial indexes cho Public Status Page (`idx_services_public`, `idx_incidents_public`, `idx_maint_public`).
+  - Tách `scheduled_reports` (cấu hình lịch, `next_run_at`, `lease_token`, `locked_at`, `consecutive_failures`, `enabled`) và `report_runs` (từng lần chạy manual/scheduled với `occurrence_key UNIQUE`, `enqueued_at`, `lease_token`, `locked_at`, `status`, `attempts`, `s3_key`).
+- **Reliability Metrics & Streaming Exporter (`backend/src/layer/reliabilityExporter.ts`):**
+  - Tính Uptime % (loại trừ `in_maintenance`, trả `null`/`"N/A"` khi `effectiveChecks = 0`), Avg/P95 latency, MTTA/MTTR (`null`/`"N/A"` khi chưa có ack/resolve), và Incident Downtime (`mergeIncidentDowntimeMinutes` cắt theo `[periodStart, periodEnd]`, gộp các khoảng chồng lấn chống tính trùng, tính tới `periodEnd` cho incident chưa resolve).
+  - Xuất streaming CSV và `ExcelJS.stream.xlsx.WorkbookWriter` ra `/tmp` (giới hạn `50,000` rows / `25 MB`), upload S3 và luôn xóa file `/tmp` trong khối `finally`.
+- **Backend Handlers (`backend/src/handlers/`):**
+  - `statusPageApi.ts` (`GET /api/public/status/{slug}`): không yêu cầu JWT, trả `404` nếu `status_page_enabled = FALSE` hoặc slug không tồn tại, chỉ trả `services`/`incidents`/`incident_events`/`maintenance_windows` có `is_public = TRUE`, kèm `Cache-Control: public, max-age=15`.
+  - `workspaceApi.ts` & `monitorApi.ts`: bổ sung `PATCH /api/workspaces/{workspaceId}/status-page` và `PATCH /api/workspaces/{workspaceId}/services/{serviceId}` (`owner`/`admin`).
+  - `reportApi.ts`: metrics API, manual export (`202` + fast-path SQS với dual-write recovery qua `enqueued_at IS NULL`), presigned S3 `GET` download (5 phút), và CRUD `report-schedules` (`cron-parser` + IANA timezone).
+  - `reportGenerator.ts`: tách rõ **Schedule Sweep (`ScheduleV2 rate(5 minutes)`)** và **SQS Worker (`Timeout: 120s`, `VisibilityTimeout: 720s`, DB lease `5m`)**. Chống enqueue trùng bằng kiểm tra `enqueued_at`/`status`/`attempts`, trả `batchItemFailures` nếu gặp active lease `< 5m`, hoàn tất trong 1 ACID TX (`report_runs = 'completed'`, cập nhật `next_run_at`, ghi `outbox('REPORT_GENERATED')`), và tạm dừng schedule (`enabled = FALSE`) sau `5` chu kỳ lỗi DLQ liên tiếp.
+  - `maintenance.ts`: bổ sung dọn `health_check_results > 90 ngày` theo batch `5,000` dòng.
+- **SAM Template (`template.yaml`):** Thêm `ReportsBucket` (private, `AES256`, lifecycle 30 ngày), `ReportDLQ`, `ReportQueue` (`VisibilityTimeout: 720s`), `RouteSettings` throttle trên `GET /api/public/status/{slug}`, `StatusPageApiFunction`, `ReportApiFunction`, `ReportGeneratorFunction` (`512 MB`, `Timeout: 120s`, `ReservedConcurrentExecutions: 2`).
+- **Frontend (`frontend/src/`):** `PublicStatusPage.tsx` (thay placeholder `/status/:slug`) và `ReportsPanel.tsx` (metrics cards, export CSV/XLSX, presigned download, scheduled reports).
+
+### 12.2. Phân loại Kết quả Kiểm chứng
+| Hạng mục | Trạng thái | Bằng chứng |
+|---|---|---|
+| Backend SAM build & unit tests (`npm --prefix backend run build && npm --prefix backend test`) | **Locally verified** | **16/16 tests PASS** (3 Phase A + 5 Phase B + 4 Phase C + 4 Phase D: public isolation, metrics/overlap/N/A, streaming CSV/XLSX + DST cron, concurrency/duplicate sweep/lease NACK/DLQ recovery & pause) |
+| Frontend TypeScript & Vite build (`npm --prefix frontend run build`) | **Locally verified** | `tsc -b` + `vite build` pass (`109 modules`, `dist/assets/index-B6FyJgmy.js 291.17 kB`) |
+| Legacy Phase 1–6 TypeScript check (`npm run build:check`) | **Locally verified** | `tsc --noEmit` exit code `0` |
+| `sam validate --lint` & `sam build --template-file template.yaml` | **Locally verified** | `template.yaml` valid; `.aws-sam/build` đóng gói `CommonLayer` (gồm `exceljs`, `cron-parser`, `@aws-sdk/lib-storage`, `@aws-sdk/s3-request-presigner`) và toàn bộ 25 functions |
+| Live AWS Public Status Page via CloudFront, S3 Presigned Download & 5m Scheduled Reports | **Planned** | Chưa deploy lên `ap-southeast-2` |
+
+
+---
+
+## 13. Service Health & Incident Management Platform — Phase E (Observability, Security Audit & Hardening)
+
+> **Trạng thái Phase E:** **Locally verified (security audit, hardening, CloudWatch IaC, SAM validation & SAM build); Live AWS observability & deployment verification Planned** (chưa deploy lên `ap-southeast-2`).
+
+### 13.1. Các phát hiện Audit & Biện pháp Hardening đã triển khai
+1. **Log Redaction & EMF Metrics (`backend/src/layer/logger.ts`, `healthCheckWorker.ts`, `reportGenerator.ts`):**
+   - Nâng cấp `logger.ts` từ lọc key top-level sang **lọc đệ quy** nested objects/arrays và scrub `Bearer <jwt>` cũng như query-string `?token=`, `?ticket=`, `?password=`, `?secret=` trong chuỗi/lỗi.
+   - Bổ sung CloudWatch Embedded Metric Format (`emitMetric`) phát metrics `HealthCheckLatencyMs`, `HealthCheckFailures`, `ReportsGenerated` vào namespace `SHM/Platform` qua stdout mà không tốn phí `PutMetricData` API.
+2. **CloudFront Security Headers & WebSocket Log Hygiene (`template.yaml`):**
+   - Thêm `FrontendResponseHeadersPolicy` (`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Content-Security-Policy`) gắn vào `DefaultCacheBehavior`.
+   - Bật `DataTraceEnabled: false` trên `WebSocketStage` để không bao giờ log query string `?ticket=`.
+3. **IAM Least Privilege (25/25 Dedicated Roles):**
+   - Tách IAM Role riêng biệt cho từng Lambda trước đây dùng chung (`InfoFunctionRole`, `MaintenanceRole`, `TicketGeneratorRole`, `WsAuthorizerRole`, `WsConnectRole`, `WsDisconnectRole`, `StatusPageApiRole`) — toàn bộ 25 Lambda functions có 25 IAM Roles riêng, không có `Resource: "*"`.
+4. **CloudWatch Dashboard, Alarms, Budget & Insights (`template.yaml`, `docs/CLOUDWATCH_INSIGHTS_QUERIES.md`):**
+   - Thêm `OpsAlertsTopic`, `ShmOperationsDashboard` (`SHM-Operations-{env}`), Alarms cho DLQs (`HealthCheckDLQ`, `NotifIngestDLQ`, `ReportDLQ` > 0), `HealthCheckWorkerErrorsAlarm`, `AuroraConnectionsHighAlarm` (`DatabaseConnections > 80`), và `MonthlyCostBudget` (`$15/tháng`, condition `HasBillingAlertEmail`).
+   - Lưu 5 truy vấn Logs Insights theo `correlationId` tại `docs/CLOUDWATCH_INSIGHTS_QUERIES.md`.
+
+### 13.2. Phân loại Kết quả Kiểm chứng
+| Hạng mục | Trạng thái | Bằng chứng |
+|---|---|---|
+| Backend Phase A–E tests (`npm --prefix backend test`) | **Locally verified** | **20/20 tests PASS** (Phase A 3 + B 5 + C 4 + D 4 + E 4: log redaction/scrubbing, EMF JSON, template IAM/Retain/timeout audit, SQL schema completeness) |
+| Frontend build (`npm --prefix frontend run build`) | **Locally verified** | `tsc -b` + `vite build` pass (`109 modules`, `291.17 kB`) |
+| Legacy Phase 1–6 check (`npm run build:check`) | **Locally verified** | `tsc --noEmit` exit code `0` |
+| `sam validate --lint` (3 templates) & `sam build --template-file template.yaml` | **Locally verified** | Cả 3 templates valid; `.aws-sam/build` đóng gói `CommonLayer` + toàn bộ 25 functions |
+| Live AWS integration, CloudWatch Dashboard/Alarms, Aurora `0 ACU` & WebSocket latency | **Planned** | Chưa deploy lên AWS (`ap-southeast-2`); **không khẳng định production-ready chỉ từ local tests** |
+
+
+---
+
+## 14. Post-Audit Remediation & Final Verification
+
+> **Trạng thái:** **READY WITH CONDITIONS** (toàn bộ 7 technical/IaC findings đã được khắc phục và xác minh cục bộ + read-only AWS CLI; live AWS integration vẫn chờ phê duyệt deploy).
+
+### 14.1. Read-Only AWS Account & Engine Verification (`ap-southeast-2`, Account `963348789774`)
+- `aws sts get-caller-identity` → Account `963348789774` (`arn:aws:iam::963348789774:user/lambda-project-cli`).
+- `aws lambda get-account-settings` → `ConcurrentExecutions: 400`, `UnreservedConcurrentExecutions: 400`, `FunctionCount: 25`.
+- `aws rds describe-db-engine-versions --engine aurora-postgresql` → xác nhận các bản standard 16.x hỗ trợ `MinCapacity: 0.0` gồm `16.8`, `16.9`, `16.10`, `16.11`, `16.13`, `16.14`, `16.15` (chọn `Default: '16.15'`).
+
+### 14.2. Các bản sửa lỗi & Kết quả kiểm chứng
+- **CRITICAL-1 & 2 (`template-database.yaml`):** Chuyển `AuroraCluster` sang `ManageMasterUserPassword: true` (`MasterUsername: shm_admin`, export `MasterUserSecret.SecretArn`), loại bỏ race condition `DependsOn` và hardcoded `dev`; khóa `AuroraEngineVersion` mặc định `'16.15'`.
+- **HIGH-1 (`incidentApi.ts`, `healthCheckWorker.ts`, `003_phase_c_incidents_notifications.sql`):** Kiểm tra ownership của `serviceId` và `monitorIds` trong transaction trước khi tạo manual incident (`400` nếu khác workspace) và bổ sung composite FK `(workspace_id, monitor_id)` trên `incident_monitors`.
+- **MEDIUM-1 & 2 (`template.yaml`, `invitationHandler.ts`, `emailSender.ts`):** Giảm `PG_POOL_MAX: '1'` cho sync HTTP/WS/singleton Lambdas và giới hạn `ReservedConcurrentExecutions` trên đủ 23 VPC Lambdas (tổng tối đa `79` connections; `60/400` reserved concurrency). Nối `SesBounceTopic` + `SesBounceQueuePolicy` + `SesBounceSubscription` + `SesConfigurationSet` (`BounceAndComplaintToSns`).
+- **MEDIUM-3 & LOW-1 (`android/`, `reliabilityExporter.ts`):** Tạo Gradle 8.9 wrapper trong `android/`, chạy `android\gradlew.bat -p android test` **BUILD SUCCESSFUL**; format `checked_at` sang ISO-8601 trong CSV/XLSX.
+- **Verification Suite:**
+  - `npm --prefix backend test` → **20/20 PASS** (bao gồm regression tests cho `HIGH-1`, `LOW-1`, `CRITICAL-1`, `MEDIUM-2`).
+  - `npm --prefix frontend run build` → **PASS** (`109 modules`).
+  - `npm run build:check` → **PASS** (Legacy `src/`).
+  - `sam validate --lint` (3 templates) & `sam build --template-file template.yaml` → **Build Succeeded** (`CommonLayer` + 25 functions).
+  - `android\gradlew.bat -p android test` → **BUILD SUCCESSFUL** (`:app:testDebugUnitTest`, `:app:testReleaseUnitTest`).

@@ -1,3 +1,15 @@
+# Service Health & Incident Management Platform (SHM) + Baseline Serverless Repo
+
+> **Live Deployment (`ap-southeast-2`, Account `963348789774`):**
+> - **Web App (CloudFront SPA + `/api/*`):** https://d2fot19x1jnhff.cloudfront.net
+> - **HTTP API (Direct):** https://1yr7i7fzsk.execute-api.ap-southeast-2.amazonaws.com
+> - **WebSocket API:** wss://xxwle5tem9.execute-api.ap-southeast-2.amazonaws.com/dev
+> - **Cognito User Pool:** `ap-southeast-2_C9gL8d7oB` · **Client ID:** `4asn9au63bobbthj5tv02qm0so`
+> - **Android Responder (`com.shm.responder`):** Built with Firebase (`android/app/google-services.json`, ignored by Git) and wired to SNS Platform Application `arn:aws:sns:ap-southeast-2:963348789774:app/GCM/shm-android-dev`.
+> - **Full Deployment & Teardown Guide:** See [docs/DEPLOYMENT_AND_TEARDOWN_RUNBOOK.md](docs/DEPLOYMENT_AND_TEARDOWN_RUNBOOK.md) (remember to tear down NAT Gateway / Aurora when not actively testing to avoid ongoing charges).
+
+---
+
 # AWS Serverless File Processing System (`lambda-file-processing-api`)
 
 > Hệ thống xử lý file Excel (`.xlsx`) bất đồng bộ trên AWS Serverless, được xây dựng với **Node.js 24 (`nodejs24.x`)** và **TypeScript**.  
