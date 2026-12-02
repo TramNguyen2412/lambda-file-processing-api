@@ -121,6 +121,7 @@ export function MonitoringPanel({
     }
   }
 
+
   async function handleCreateMonitor(e: React.FormEvent) {
     e.preventDefault();
     onError('');
@@ -144,6 +145,7 @@ export function MonitoringPanel({
     }
   }
 
+
   async function handleToggleMonitor(m: MonitorItem) {
     onError('');
     const action = m.monitor_status === 'active' ? 'pause' : 'resume';
@@ -158,6 +160,7 @@ export function MonitoringPanel({
       onError((err as Error).message);
     }
   }
+
 
   async function handleCreateWindow(e: React.FormEvent) {
     e.preventDefault();
@@ -177,6 +180,57 @@ export function MonitoringPanel({
         }),
       });
       setMwTitle('');
+      await loadAll();
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  }
+
+
+  async function handleDeleteService(s: ServiceItem) {
+    if (!window.confirm(`Delete service "${s.name}"? This also removes its monitors and check history (existing incidents are preserved).`)) {
+      return;
+    }
+    onError('');
+    try {
+      await apiFetch(`/api/workspaces/${workspaceId}/services/${s.service_id}`, {
+        method: 'DELETE',
+        token,
+        onColdResume,
+      });
+      await loadAll();
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  }
+
+  async function handleDeleteMonitor(m: MonitorItem) {
+    if (!window.confirm(`Delete monitor "${m.name}"? Use Pause to temporarily stop checks and keep history; Delete permanently removes its check history.`)) {
+      return;
+    }
+    onError('');
+    try {
+      await apiFetch(`/api/workspaces/${workspaceId}/monitors/${m.monitor_id}`, {
+        method: 'DELETE',
+        token,
+        onColdResume,
+      });
+      if (selectedMonitor?.monitor_id === m.monitor_id) setSelectedMonitor(null);
+      await loadAll();
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  }
+
+  async function handleDeleteWindow(w: MaintenanceWindowItem) {
+    if (!window.confirm(`Delete maintenance window "${w.title}"?`)) return;
+    onError('');
+    try {
+      await apiFetch(`/api/workspaces/${workspaceId}/maintenance-windows/${w.window_id}`, {
+        method: 'DELETE',
+        token,
+        onColdResume,
+      });
       await loadAll();
     } catch (err) {
       onError((err as Error).message);
@@ -204,8 +258,18 @@ export function MonitoringPanel({
             <span style={{ color: 'var(--muted)', fontSize: 14 }}>No services yet.</span>
           ) : (
             services.map((s) => (
-              <span key={s.service_id} className="badge">
-                {s.name} {s.is_public ? '(public)' : '(private)'}
+              <span key={s.service_id} className="badge" style={{ gap: 8 }}>
+                <span>{s.name} {s.is_public ? '(public)' : '(private)'}</span>
+                {canManage && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ color: '#dc2626', padding: 0, fontSize: 12 }}
+                    onClick={() => handleDeleteService(s)}
+                  >
+                    Delete
+                  </button>
+                )}
               </span>
             ))
           )}
@@ -257,9 +321,14 @@ export function MonitoringPanel({
                     History
                   </button>
                   {canManage && (
-                    <button type="button" className="secondary" onClick={() => handleToggleMonitor(m)}>
-                      {m.monitor_status === 'active' ? 'Pause' : 'Resume'}
-                    </button>
+                    <>
+                      <button type="button" className="secondary" onClick={() => handleToggleMonitor(m)}>
+                        {m.monitor_status === 'active' ? 'Pause' : 'Resume'}
+                      </button>
+                      <button type="button" className="danger" onClick={() => handleDeleteMonitor(m)}>
+                        Delete
+                      </button>
+                    </>
                   )}
                 </td>
               </tr>
@@ -331,6 +400,7 @@ export function MonitoringPanel({
               <th>Title</th>
               <th>Window</th>
               <th>Suppress Alerts</th>
+              {canManage && <th>Action</th>}
             </tr>
           </thead>
           <tbody>
@@ -339,6 +409,13 @@ export function MonitoringPanel({
                 <td>{w.title}</td>
                 <td>{new Date(w.starts_at).toLocaleString()} → {new Date(w.ends_at).toLocaleString()}</td>
                 <td>{w.suppress_alerts ? 'Yes' : 'No'}</td>
+                {canManage && (
+                  <td>
+                    <button type="button" className="danger" onClick={() => handleDeleteWindow(w)}>
+                      Delete
+                    </button>
+                  </td>
+                )}
               </tr>
             ))}
           </tbody>

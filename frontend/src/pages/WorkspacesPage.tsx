@@ -20,6 +20,8 @@ interface WorkspacesPageProps {
   onInvite: (e: React.FormEvent) => void;
   onRoleChange: (userId: string, role: string) => void;
   onTransferOwnership: (newOwnerId: string) => void;
+  onRemoveMember: (userId: string, email: string) => void;
+  onCancelInvite: (invitationId: string, email: string) => void;
 }
 
 export function WorkspacesPage({
@@ -40,6 +42,8 @@ export function WorkspacesPage({
   onInvite,
   onRoleChange,
   onTransferOwnership,
+  onRemoveMember,
+  onCancelInvite,
 }: WorkspacesPageProps) {
   return (
     <div className="page-stack">
@@ -169,6 +173,15 @@ export function WorkspacesPage({
                             Transfer Ownership
                           </button>
                         )}
+                        {(activeWs.role === 'owner' || activeWs.role === 'admin') && m.role !== 'owner' && (
+                          <button
+                            type="button"
+                            className="danger"
+                            onClick={() => onRemoveMember(m.user_id, m.email)}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -213,6 +226,7 @@ export function WorkspacesPage({
                         <th>Role</th>
                         <th>Status</th>
                         <th>Expires</th>
+                        <th>Action</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -224,6 +238,17 @@ export function WorkspacesPage({
                             <span className="badge">{inv.status}</span>
                           </td>
                           <td>{new Date(inv.expires_at).toLocaleDateString()}</td>
+                          <td>
+                            {inv.status === 'pending' && (
+                              <button
+                                type="button"
+                                className="danger"
+                                onClick={() => onCancelInvite(inv.invitation_id, inv.email)}
+                              >
+                                Cancel
+                              </button>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

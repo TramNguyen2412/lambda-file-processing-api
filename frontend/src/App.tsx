@@ -348,6 +348,42 @@ export default function App() {
     }
   }
 
+  async function handleRemoveMember(userId: string, email: string) {
+    if (!activeWs) return;
+    if (!window.confirm(`Remove member "${email}" from workspace "${activeWs.name}"? Their Cognito account will remain intact.`)) {
+      return;
+    }
+    setError('');
+    try {
+      await apiFetch(`/api/workspaces/${activeWs.workspace_id}/members/${userId}`, {
+        method: 'DELETE',
+        token: jwt,
+        onColdResume: setColdResuming,
+      });
+      setInfoMsg(`Removed ${email} from workspace.`);
+      await loadWorkspaceDetails(activeWs.workspace_id, activeWs.role);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleCancelInvite(invitationId: string, email: string) {
+    if (!activeWs) return;
+    if (!window.confirm(`Cancel pending invitation for "${email}"?`)) return;
+    setError('');
+    try {
+      await apiFetch(`/api/workspaces/${activeWs.workspace_id}/invitations/${invitationId}`, {
+        method: 'DELETE',
+        token: jwt,
+        onColdResume: setColdResuming,
+      });
+      setInfoMsg(`Cancelled invitation for ${email}.`);
+      await loadWorkspaceDetails(activeWs.workspace_id, activeWs.role);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
   async function handleTransferOwnership(newOwnerId: string) {
     if (!activeWs) return;
     setError('');
@@ -566,6 +602,8 @@ export default function App() {
                           onInvite={handleInvite}
                           onRoleChange={handleRoleChange}
                           onTransferOwnership={handleTransferOwnership}
+                          onRemoveMember={handleRemoveMember}
+                          onCancelInvite={handleCancelInvite}
                         />
                       }
                     />

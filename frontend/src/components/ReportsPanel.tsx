@@ -129,6 +129,36 @@ export function ReportsPanel({
     }
   }
 
+  async function handleDeleteReport(reportId: string) {
+    if (!window.confirm('Delete this report and its generated S3 file?')) return;
+    onError('');
+    try {
+      await apiFetch(`/api/workspaces/${workspaceId}/reports/${reportId}`, {
+        method: 'DELETE',
+        token,
+        onColdResume,
+      });
+      await loadAll();
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  }
+
+  async function handleDeleteSchedule(scheduleId: string, name: string) {
+    if (!window.confirm(`Delete scheduled report "${name}"?`)) return;
+    onError('');
+    try {
+      await apiFetch(`/api/workspaces/${workspaceId}/report-schedules/${scheduleId}`, {
+        method: 'DELETE',
+        token,
+        onColdResume,
+      });
+      await loadAll();
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  }
+
   return (
     <div className="card">
       <div className="row between" style={{ marginBottom: 12 }}>
@@ -180,10 +210,15 @@ export function ReportsPanel({
                 <td>{r.period_days}d</td>
                 <td><span className="badge">{r.status}</span></td>
                 <td>{new Date(r.created_at).toLocaleString()}</td>
-                <td>
+                <td className="row">
                   {r.status === 'completed' && (
                     <button type="button" className="secondary" onClick={() => handleDownload(r.report_id)}>
                       Download
+                    </button>
+                  )}
+                  {canSchedule && (
+                    <button type="button" className="danger" onClick={() => handleDeleteReport(r.report_id)}>
+                      Delete
                     </button>
                   )}
                 </td>
@@ -207,9 +242,14 @@ export function ReportsPanel({
             <button type="submit">Create Schedule</button>
           </form>
           {schedules.map((s) => (
-            <div key={s.schedule_id} style={{ fontSize: 13, marginBottom: 4 }}>
-              <strong>{s.name}</strong> ({s.format}, <code>{s.cron_expr}</code> {s.timezone}) —{' '}
-              {s.enabled ? `Next: ${new Date(s.next_run_at).toLocaleString()}` : `PAUSED (${s.last_error})`}
+            <div key={s.schedule_id} className="row between" style={{ fontSize: 13, marginBottom: 6 }}>
+              <span>
+                <strong>{s.name}</strong> ({s.format}, <code>{s.cron_expr}</code> {s.timezone}) —{' '}
+                {s.enabled ? `Next: ${new Date(s.next_run_at).toLocaleString()}` : `PAUSED (${s.last_error})`}
+              </span>
+              <button type="button" className="danger" onClick={() => handleDeleteSchedule(s.schedule_id, s.name)}>
+                Delete
+              </button>
             </div>
           ))}
         </>

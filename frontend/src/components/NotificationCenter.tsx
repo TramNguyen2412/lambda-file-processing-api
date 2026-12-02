@@ -26,7 +26,9 @@ export function NotificationCenter({
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [prefs, setPrefs] = useState({ ws_enabled: true, email_enabled: true, push_enabled: true });
+  const [page, setPage] = useState(1);
   const wsRef = useRef<WebSocket | null>(null);
+  const pageSize = 10;
 
   async function fetchNotifications() {
     const res = await apiFetch<{ notifications: NotificationItem[] }>('/api/notifications', { token, onColdResume });
@@ -91,6 +93,12 @@ export function NotificationCenter({
     setNotifications((prev) => prev.map((n) => (n.notification_id === id ? { ...n, read_at: new Date().toISOString() } : n)));
   }
 
+  async function markAllRead() {
+    await apiFetch('/api/notifications/read-all', { method: 'POST', token, onColdResume });
+    const now = new Date().toISOString();
+    setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: now })));
+  }
+
   async function togglePref(key: keyof typeof prefs) {
     const next = { ...prefs, [key]: !prefs[key] };
     setPrefs(next);
@@ -107,6 +115,9 @@ export function NotificationCenter({
   }
 
   const unreadCount = notifications.filter((n) => !n.read_at).length;
+  const totalPages = Math.max(1, Math.ceil(notifications.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedNotifs = notifications.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   return (
     <div className="card">
@@ -115,6 +126,9 @@ export function NotificationCenter({
           Notification Center <span className="badge">{unreadCount} unread</span>
         </h3>
         <div className="row" style={{ fontSize: 13 }}>
+          <button type="button" className="secondary" disabled={unreadCount === 0} onClick={markAllRead}>
+            Mark All Read
+          </button>
           <span className="badge">WS: {wsConnected ? 'Live' : WS_BASE_URL ? 'Disconnected' : 'Local'}</span>
           <label className="row" style={{ gap: 4 }}>
             <input type="checkbox" checked={prefs.ws_enabled} onChange={() => togglePref('ws_enabled')} /> WS
@@ -140,7 +154,7 @@ export function NotificationCenter({
             </tr>
           </thead>
           <tbody>
-            {notifications.slice(0, 10).map((n) => (
+            {pagedNotifs.map((n) => (
               <tr key={n.notification_id} style={{ opacity: n.read_at ? 0.6 : 1 }}>
                 <td>{n.title}</td>
                 <td>{n.body}</td>
@@ -156,6 +170,21 @@ export function NotificationCenter({
             ))}
           </tbody>
         </table>
+      )}
+      {totalPages > 1 && (
+        <div className="row between" style={{ marginTop: 12 }}>
+          <span style={{ fontSize: 13, color: 'var(--muted)' }}>
+            Page {safePage} of {totalPages}
+          </span>
+          <div className="row">
+            <button type="button" className="secondary" disabled={safePage <= 1} onClick={() => setPage((p) => p - 1)}>
+              Previous
+            </button>
+            <button type="button" className="secondary" disabled={safePage >= totalPages} onClick={() => setPage((p) => p + 1)}>
+              Next
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );
