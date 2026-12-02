@@ -1,4 +1,4 @@
-import { SNSClient, CreatePlatformEndpointCommand } from '@aws-sdk/client-sns';
+import { SNSClient, CreatePlatformEndpointCommand, SetEndpointAttributesCommand } from '@aws-sdk/client-sns';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
 import { ensureUser, extractAuthUser, getCorrelationId, getWorkspaceRole } from '../layer/auth';
 import { logError, logInfo } from '../layer/logger';
@@ -103,14 +103,34 @@ export function createNotificationApiHandler(getPoolFn: () => Promise<PoolLike> 
         let endpointArn: string | null = null;
         const appArn = process.env.SNS_PLATFORM_APP_ARN;
         if (appArn) {
-          const epRes = await snsClient.send(
-            new CreatePlatformEndpointCommand({
-              PlatformApplicationArn: appArn,
-              Token: token,
-              CustomUserData: authUser.userId,
-            }),
-          );
-          endpointArn = epRes.EndpointArn || null;
+          try {
+            const epRes = await snsClient.send(
+              new CreatePlatformEndpointCommand({
+                PlatformApplicationArn: appArn,
+                Token: token,
+                CustomUserData: authUser.userId,
+              }),
+            );
+            endpointArn = epRes.EndpointArn || null;
+          } catch (snsErr) {
+            const msg = snsErr instanceof Error ? snsErr.message : String(snsErr);
+            const match = msg.match(/arn:aws:sns:[^\s,;]+/);
+            if (match) {
+              endpointArn = match[0];
+              await snsClient.send(
+                new SetEndpointAttributesCommand({
+                  EndpointArn: endpointArn,
+                  Attributes: {
+                    Token: token,
+                    Enabled: 'true',
+                    CustomUserData: authUser.userId,
+                  },
+                }),
+              );
+            } else {
+              throw snsErr;
+            }
+          }
         }
 
         await pool.query(
