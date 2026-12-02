@@ -27,9 +27,10 @@ async function defaultSendPush(params: {
   if (!params.endpointArn) {
     throw new Error('Missing SNS Platform Endpoint ARN for device token');
   }
-  const fcmPayload = params.silent
-    ? { data: params.data, android: { priority: 'high' } }
-    : { notification: { title: params.title, body: params.body }, data: params.data, android: { priority: 'high' } };
+  const v1Message = params.silent
+    ? { data: params.data, android: { priority: 'HIGH' } }
+    : { notification: { title: params.title, body: params.body }, data: params.data, android: { priority: 'HIGH' } };
+  const fcmPayload = { fcmV1Message: { message: v1Message } };
 
   await snsClient.send(
     new PublishCommand({

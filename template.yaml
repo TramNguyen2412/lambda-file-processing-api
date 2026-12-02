@@ -1922,6 +1922,9 @@ Resources:
               - Effect: Allow
                 Action: sns:CreatePlatformEndpoint
                 Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/GCM/*
+              - Effect: Allow
+                Action: sns:SetEndpointAttributes
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/GCM/*
 
   NotificationApiFunction:
     Type: AWS::Serverless::Function
