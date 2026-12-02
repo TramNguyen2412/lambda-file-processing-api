@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
@@ -149,6 +149,27 @@ export function createReportApiHandler(
 
         const url = await presignFn(bucket, run.s3_key, `reliability-report-${reportId}.${run.format}`);
         return jsonResponse(200, { downloadUrl: url, expiresInSeconds: 300 }, correlationId);
+      }
+
+      // DELETE /api/workspaces/{workspaceId}/reports/{reportId}
+      if (method === 'DELETE' && reportId && path === `/api/workspaces/${workspaceId}/reports/${reportId}`) {
+        if (!hasMinimumRole(role, 'admin')) {
+          return errorResponse(403, 'FORBIDDEN', 'Only owners and admins can delete reports', correlationId);
+        }
+        const delRes = await pool.query<{ s3_key: string | null }>(
+          `DELETE FROM report_runs WHERE report_id = $1 AND workspace_id = $2 RETURNING s3_key`,
+          [reportId, workspaceId],
+        );
+        const deleted = delRes.rows[0];
+        if (!deleted) return errorResponse(404, 'NOT_FOUND', 'Report not found', correlationId);
+
+        const bucket = process.env.REPORTS_BUCKET_NAME;
+        if (bucket && deleted.s3_key) {
+          await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: deleted.s3_key })).catch((s3Err) => {
+            logWarn('Failed to delete report S3 object', { correlationId, reportId, error: String(s3Err) });
+          });
+        }
+        return jsonResponse(200, { deleted: true, reportId }, correlationId);
       }
 
       // GET / POST /api/workspaces/{workspaceId}/report-schedules

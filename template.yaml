@@ -504,6 +504,14 @@ Resources:
             Method: GET
             Auth:
               Authorizer: CognitoJwtAuth
+        CancelInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/invitations/{invitationId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
         ResendInvite:
           Type: HttpApi
           Properties:
@@ -1967,6 +1975,14 @@ Resources:
             Method: POST
             Auth:
               Authorizer: CognitoJwtAuth
+        MarkAllNotificationsRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/notifications/read-all
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuth
         GetNotifPrefs:
           Type: HttpApi
           Properties:
@@ -2156,7 +2172,7 @@ Resources:
                 Action: sqs:SendMessage
                 Resource: !GetAtt ReportQueue.Arn
               - Effect: Allow
-                Action: s3:GetObject
+                Action: [s3:GetObject, s3:DeleteObject]
                 Resource: !Sub ${ReportsBucket.Arn}/*
 
   ReportApiFunction:
@@ -2213,6 +2229,14 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /api/workspaces/{workspaceId}/reports/{reportId}/download
             Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuth
+        DeleteReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/reports/{reportId}
+            Method: DELETE
             Auth:
               Authorizer: CognitoJwtAuth
         ListSchedules:

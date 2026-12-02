@@ -49,6 +49,16 @@ export function createNotificationApiHandler(getPoolFn: () => Promise<PoolLike> 
         return jsonResponse(200, { notifications: res.rows }, correlationId);
       }
 
+      // POST /api/notifications/read-all
+      if (method === 'POST' && path === '/api/notifications/read-all') {
+        const res = await pool.query(
+          `UPDATE notifications SET read_at = NOW()
+           WHERE user_id = $1 AND read_at IS NULL`,
+          [authUser.userId],
+        );
+        return jsonResponse(200, { readAll: true, updated: res.rowCount || 0 }, correlationId);
+      }
+
       // POST /api/notifications/{notificationId}/read
       if (method === 'POST' && notificationId && path === `/api/notifications/${notificationId}/read`) {
         await pool.query(

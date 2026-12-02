@@ -160,6 +160,25 @@ export function createInvitationHandler(
         return jsonResponse(200, { invitations: res.rows }, correlationId);
       }
 
+      // DELETE /api/workspaces/{workspaceId}/invitations/{invitationId} (cancel pending invite)
+      if (method === 'DELETE' && workspaceId && invitationId && path === `/api/workspaces/${workspaceId}/invitations/${invitationId}`) {
+        const callerRole = await getWorkspaceRole(pool, workspaceId, authUser.userId);
+        if (!hasMinimumRole(callerRole, 'admin')) {
+          return errorResponse(403, 'FORBIDDEN', 'Only owners and admins can cancel invitations', correlationId);
+        }
+        const res = await pool.query(
+          `UPDATE invitations SET status = 'cancelled'
+           WHERE invitation_id = $1 AND workspace_id = $2 AND status = 'pending'
+           RETURNING invitation_id`,
+          [invitationId, workspaceId],
+        );
+        if (!res.rows[0]) {
+          return errorResponse(404, 'NOT_FOUND', 'Pending invitation not found', correlationId);
+        }
+        logInfo('Invitation cancelled', { correlationId, workspaceId, userId: authUser.userId });
+        return jsonResponse(200, { cancelled: true, invitationId }, correlationId);
+      }
+
       // POST /api/invitations/{invitationId}/resend
       if (method === 'POST' && invitationId && path === `/api/invitations/${invitationId}/resend`) {
         const existing = await pool.query<{
