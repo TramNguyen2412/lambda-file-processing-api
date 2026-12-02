@@ -173,7 +173,7 @@ class IncidentDetailActivity : AppCompatActivity() {
         detail.comments.forEach { c ->
             val card = UiHelpers.makeRoundedCard(this, bottomMarginDp = 8)
             val head = TextView(this).apply {
-                text = "💬 ${c.authorName} • ${UiHelpers.formatLocalDateTime(c.createdAt)}"
+                text = "${c.authorName} • ${UiHelpers.formatLocalDateTime(c.createdAt)}"
                 setTextColor(ContextCompat.getColor(context, R.color.shm_blue_dark))
                 textSize = 12f
                 setTypeface(null, Typeface.BOLD)
@@ -252,13 +252,13 @@ class IncidentDetailActivity : AppCompatActivity() {
 
     private fun formatEventMeta(eventType: String): Pair<Int, String> {
         return when (eventType.uppercase()) {
-            "CREATED" -> R.color.shm_danger to "🔥 Sự cố được tạo"
-            "ACKNOWLEDGED" -> R.color.shm_blue to "👍 Đã nhận xử lý"
-            "STATUS_CHANGED" -> R.color.shm_orange to "🔄 Đổi trạng thái"
-            "ASSIGNED" -> R.color.shm_blue_dark to "👤 Đã phân công"
-            "ESCALATED" -> R.color.shm_warn to "🚨 Đã leo thang"
-            "RESOLVED" -> R.color.shm_ok to "✅ Đã giải quyết"
-            "PUBLIC_UPDATE" -> R.color.shm_blue to "📢 Cập nhật công khai"
+            "CREATED" -> R.color.shm_danger to "Sự cố được tạo"
+            "ACKNOWLEDGED" -> R.color.shm_blue to "Đã nhận xử lý"
+            "STATUS_CHANGED" -> R.color.shm_orange to "Đổi trạng thái"
+            "ASSIGNED" -> R.color.shm_blue_dark to "Đã phân công"
+            "ESCALATED" -> R.color.shm_warn to "Đã leo thang"
+            "RESOLVED" -> R.color.shm_ok to "Đã giải quyết"
+            "PUBLIC_UPDATE" -> R.color.shm_blue to "Cập nhật công khai"
             else -> R.color.shm_muted to eventType
         }
     }

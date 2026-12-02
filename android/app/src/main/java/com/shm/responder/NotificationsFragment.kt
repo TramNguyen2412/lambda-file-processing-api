@@ -103,15 +103,20 @@ class NotificationsFragment : Fragment() {
         }
     }
 
-    private fun notifIcon(type: String, title: String): String {
+    private fun notifBadgeSpec(type: String, title: String): Triple<String, Int, Int> {
         return when (type.uppercase()) {
-            "INCIDENT_RESOLVED" -> "✅"
-            "INCIDENT_ESCALATED" -> "🚨"
-            "INCIDENT_CREATED" -> "🔥"
-            "INCIDENT_ASSIGNED", "INCIDENT_MENTIONED" -> "💬"
-            "MONITOR_STATUS_CHANGED" -> if (title.contains("up", ignoreCase = true)) "🟢" else "⚠️"
-            "REPORT_GENERATED" -> "📊"
-            else -> "🔔"
+            "INCIDENT_RESOLVED" -> Triple("RESOLVED", R.color.shm_ok_soft, R.color.shm_ok_text)
+            "INCIDENT_ESCALATED" -> Triple("ESCALATED", R.color.shm_danger_soft, R.color.shm_danger_text)
+            "INCIDENT_CREATED" -> Triple("INCIDENT", R.color.shm_danger_soft, R.color.shm_danger_text)
+            "INCIDENT_ASSIGNED" -> Triple("ASSIGNED", R.color.shm_orange_soft, R.color.shm_orange_text)
+            "INCIDENT_MENTIONED" -> Triple("MENTION", R.color.shm_orange_soft, R.color.shm_orange_text)
+            "MONITOR_STATUS_CHANGED" -> {
+                val isUp = title.contains("up", ignoreCase = true)
+                if (isUp) Triple("MONITOR", R.color.shm_ok_soft, R.color.shm_ok_text)
+                else Triple("MONITOR", R.color.shm_warn_soft, R.color.shm_warn_text)
+            }
+            "REPORT_GENERATED" -> Triple("REPORT", R.color.shm_blue_soft, R.color.shm_blue_dark)
+            else -> Triple("INFO", R.color.shm_blue_soft, R.color.shm_blue_dark)
         }
     }
 
@@ -142,8 +147,16 @@ class NotificationsFragment : Fragment() {
             }
             topRow.addView(dot)
         }
+        val (tagLabel, tagBg, tagFg) = notifBadgeSpec(n.type, n.title)
+        val tagPill = UiHelpers.makePill(requireContext(), tagLabel, tagBg, tagFg).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = UiHelpers.dp(requireContext(), 8) }
+        }
+        topRow.addView(tagPill)
         val titleTv = TextView(requireContext()).apply {
-            text = "${notifIcon(n.type, n.title)} ${n.title}"
+            text = n.title
             setTextColor(ContextCompat.getColor(context, R.color.shm_text))
             textSize = 14f
             setTypeface(null, if (isUnread) Typeface.BOLD else Typeface.NORMAL)
