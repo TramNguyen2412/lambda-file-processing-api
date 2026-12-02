@@ -80,12 +80,21 @@ export function DashboardPage({
     .reverse()
     .map((c) => c.response_ms ?? 0);
 
+  const activeMonitors = monitors.filter((m) => m.monitor_status === 'active');
+  const activeUptimeValues = activeMonitors.map((m) => m.uptime_24h).filter((v): v is number => v != null);
+  const activeAvgUptime =
+    activeUptimeValues.length > 0
+      ? activeUptimeValues.reduce((s, v) => s + v, 0) / activeUptimeValues.length
+      : null;
+
   const uptimeDisplay =
-    metrics && metrics.uptimePct !== null
-      ? `${metrics.uptimePct.toFixed(1)}%`
-      : monitors.length > 0 && monitors.every((m) => m.health_state === 'up')
-        ? '100.0%'
-        : '—';
+    activeAvgUptime !== null
+      ? `${activeAvgUptime.toFixed(1)}%`
+      : metrics && metrics.uptimePct !== null
+        ? `${metrics.uptimePct.toFixed(1)}%`
+        : activeMonitors.length > 0 && activeMonitors.every((m) => m.health_state === 'up')
+          ? '100.0%'
+          : '—';
 
   const avgResponseDisplay =
     metrics && metrics.avgResponseMs !== null
@@ -210,13 +219,20 @@ export function DashboardPage({
                 onChange={(e) => onDaysChange(Number(e.target.value))}
                 className="compact-select"
               >
+                <option value={1}>Last 24 hours</option>
                 <option value={7}>Last 7 days</option>
                 <option value={30}>Last 30 days</option>
-                <option value={90}>Last 90 days</option>
               </select>
             </div>
           </div>
-          <SystemOverviewChart checks={checks} />
+          {loading && checks.length === 0 ? (
+            <div className="skeleton-line" style={{ height: 180, width: '100%' }} />
+          ) : (
+            <SystemOverviewChart checks={checks} />
+          )}
+          <div className="helper-text" style={{ marginTop: 6 }}>
+            Service Uptime is calculated from active monitors only (paused monitors are excluded).
+          </div>
         </div>
 
         <div className="card">

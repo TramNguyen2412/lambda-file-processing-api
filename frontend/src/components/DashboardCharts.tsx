@@ -61,7 +61,7 @@ export function SystemOverviewChart({ checks }: { checks: CheckResultSummary[] }
   const width = 560;
   const height = 190;
   const padL = 42;
-  const padR = 14;
+  const padR = 46;
   const padT = 14;
   const padB = 26;
   const plotW = width - padL - padR;
@@ -79,7 +79,7 @@ export function SystemOverviewChart({ checks }: { checks: CheckResultSummary[] }
   const latencyCoords = ordered.map((c, idx) => {
     const x = padL + (ordered.length === 1 ? plotW / 2 : (idx / (ordered.length - 1)) * plotW);
     const ms = c.response_ms ?? 0;
-    const y = padT + plotH - (ms / maxMs) * (plotH * 0.75);
+    const y = padT + plotH - (ms / maxMs) * plotH;
     return { x, y, ms };
   });
 
@@ -102,11 +102,15 @@ export function SystemOverviewChart({ checks }: { checks: CheckResultSummary[] }
         </defs>
         {[0, 25, 50, 75, 100].map((pct) => {
           const y = padT + plotH - (pct / 100) * plotH;
+          const msTick = Math.round((pct / 100) * maxMs);
           return (
             <g key={pct}>
               <line x1={padL} y1={y} x2={width - padR} y2={y} stroke="#e2e8f0" strokeDasharray="3 3" />
               <text x={padL - 8} y={y + 4} textAnchor="end" fontSize="10" fill="#64748b">
                 {pct}%
+              </text>
+              <text x={width - padR + 6} y={y + 4} textAnchor="start" fontSize="10" fill="#059669">
+                {msTick} ms
               </text>
             </g>
           );

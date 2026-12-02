@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { ConfirmModal } from '../components/Skeleton';
 import type { Invitation, Member, Workspace } from '../types';
+import { slugify } from '../utils/format';
 
 interface WorkspacesPageProps {
   workspaces: Workspace[];
@@ -45,6 +47,16 @@ export function WorkspacesPage({
   onRemoveMember,
   onCancelInvite,
 }: WorkspacesPageProps) {
+  const [slugEdited, setSlugEdited] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  } | null>(null);
+  const slugDuplicate = Boolean(newWsSlug) && workspaces.some((w) => w.slug === newWsSlug);
+
   return (
     <div className="page-stack">
       <div className="page-header">
@@ -110,7 +122,11 @@ export function WorkspacesPage({
                 id="ws-name"
                 placeholder="e.g. Core Platform Ops"
                 value={newWsName}
-                onChange={(e) => setNewWsName(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNewWsName(val);
+                  if (!slugEdited) setNewWsSlug(slugify(val));
+                }}
                 required
               />
             </div>
@@ -120,9 +136,17 @@ export function WorkspacesPage({
                 id="ws-slug"
                 placeholder="e.g. core-ops"
                 value={newWsSlug}
-                onChange={(e) => setNewWsSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'))}
+                onChange={(e) => {
+                  setSlugEdited(true);
+                  setNewWsSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'));
+                }}
                 required
               />
+              {slugDuplicate && (
+                <span className="helper-text" style={{ color: '#dc2626' }}>
+                  You already have a workspace with slug &ldquo;{newWsSlug}&rdquo;.
+                </span>
+              )}
             </div>
             <button type="submit" className="btn-primary">
               Create Workspace
@@ -156,32 +180,55 @@ export function WorkspacesPage({
                       <td>
                         <span className="badge">{m.role}</span>
                       </td>
-                      <td className="row">
-                        {(activeWs.role === 'owner' || activeWs.role === 'admin') && m.role !== 'owner' && (
-                          <select value={m.role} onChange={(e) => onRoleChange(m.user_id, e.target.value)}>
-                            <option value="viewer">viewer</option>
-                            <option value="responder">responder</option>
-                            {activeWs.role === 'owner' && <option value="admin">admin</option>}
-                          </select>
-                        )}
-                        {activeWs.role === 'owner' && m.role !== 'owner' && (
-                          <button
-                            type="button"
-                            className="secondary"
-                            onClick={() => onTransferOwnership(m.user_id)}
-                          >
-                            Transfer Ownership
-                          </button>
-                        )}
-                        {(activeWs.role === 'owner' || activeWs.role === 'admin') && m.role !== 'owner' && (
-                          <button
-                            type="button"
-                            className="danger"
-                            onClick={() => onRemoveMember(m.user_id, m.email)}
-                          >
-                            Remove
-                          </button>
-                        )}
+                      <td>
+                        <div className="row">
+                          {(activeWs.role === 'owner' || activeWs.role === 'admin') && m.role !== 'owner' && (
+                            <select value={m.role} onChange={(e) => onRoleChange(m.user_id, e.target.value)}>
+                              <option value="viewer">viewer</option>
+                              <option value="responder">responder</option>
+                              {activeWs.role === 'owner' && <option value="admin">admin</option>}
+                            </select>
+                          )}
+                          {activeWs.role === 'owner' && m.role !== 'owner' && (
+                            <button
+                              type="button"
+                              className="secondary"
+                              onClick={() =>
+                                setConfirmState({
+                                  title: 'Transfer Workspace Ownership',
+                                  message: `Transfer ownership of "${activeWs.name}" to ${m.email}? You will become an admin.`,
+                                  confirmLabel: 'Transfer Ownership',
+                                  danger: false,
+                                  onConfirm: () => {
+                                    setConfirmState(null);
+                                    onTransferOwnership(m.user_id);
+                                  },
+                                })
+                              }
+                            >
+                              Transfer Ownership
+                            </button>
+                          )}
+                          {(activeWs.role === 'owner' || activeWs.role === 'admin') && m.role !== 'owner' && (
+                            <button
+                              type="button"
+                              className="danger"
+                              onClick={() =>
+                                setConfirmState({
+                                  title: 'Remove Team Member',
+                                  message: `Remove "${m.email}" from workspace "${activeWs.name}"? Their Cognito account stays intact.`,
+                                  confirmLabel: 'Remove Member',
+                                  onConfirm: () => {
+                                    setConfirmState(null);
+                                    onRemoveMember(m.user_id, m.email);
+                                  },
+                                })
+                              }
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -259,6 +306,15 @@ export function WorkspacesPage({
           )}
         </>
       )}
+      <ConfirmModal
+        open={Boolean(confirmState)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel || 'Confirm'}
+        danger={confirmState?.danger}
+        onConfirm={() => confirmState?.onConfirm()}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 }

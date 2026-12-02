@@ -1,14 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../api/client';
-
-interface NotificationItem {
-  notification_id: string;
-  type: string;
-  title: string;
-  body: string;
-  read_at: string | null;
-  created_at: string;
-}
+import type { NotificationSummary } from '../types';
+import { formatDateTime, formatRelativeTime } from '../utils/format';
+import { TableSkeleton } from './Skeleton';
+import { getNotifVisual } from './Toast';
 
 const WS_BASE_URL = (
   import.meta.env.VITE_WS_URL || 'wss://xxwle5tem9.execute-api.ap-southeast-2.amazonaws.com/dev'
@@ -18,90 +14,104 @@ export function NotificationCenter({
   workspaceId,
   token,
   onColdResume,
+  onOpenNotification,
 }: {
   workspaceId: string;
   token: string;
   onColdResume: (v: boolean) => void;
+  onOpenNotification?: (n: NotificationSummary) => void;
 }) {
-  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const queryClient = useQueryClient();
   const [wsConnected, setWsConnected] = useState(false);
-  const [prefs, setPrefs] = useState({ ws_enabled: true, email_enabled: true, push_enabled: true });
   const [page, setPage] = useState(1);
   const wsRef = useRef<WebSocket | null>(null);
   const pageSize = 10;
 
-  async function fetchNotifications() {
-    const res = await apiFetch<{ notifications: NotificationItem[] }>('/api/notifications', { token, onColdResume });
-    setNotifications(res.notifications);
-  }
+  const notifQ = useQuery({
+    queryKey: ['notifications'],
+    queryFn: async () => {
+      const res = await apiFetch<{ notifications: NotificationSummary[] }>('/api/notifications', { token, onColdResume });
+      return res.notifications;
+    },
+    enabled: Boolean(token),
+  });
 
-  async function fetchPrefs() {
-    if (!workspaceId) return;
-    const res = await apiFetch<{ preferences: typeof prefs }>(`/api/workspaces/${workspaceId}/notification-preferences`, {
-      token,
-      onColdResume,
-    });
-    setPrefs(res.preferences);
-  }
+  const prefsQ = useQuery({
+    queryKey: ['notif-prefs', workspaceId],
+    queryFn: async () => {
+      const res = await apiFetch<{ preferences: { ws_enabled: boolean; email_enabled: boolean; push_enabled: boolean } }>(
+        `/api/workspaces/${workspaceId}/notification-preferences`,
+        { token, onColdResume },
+      );
+      return res.preferences;
+    },
+    enabled: Boolean(workspaceId && token),
+  });
 
-  async function connectWebSocket() {
-    if (!WS_BASE_URL || !token) return;
-    try {
-      const { ticketId } = await apiFetch<{ ticketId: string }>('/api/ws/ticket', {
-        method: 'POST',
-        token,
-        onColdResume,
-      });
-      const ws = new WebSocket(`${WS_BASE_URL}?ticket=${encodeURIComponent(ticketId)}`);
-      wsRef.current = ws;
-      ws.onopen = () => {
-        setWsConnected(true);
-        // Catch-up via REST on reconnect
-        fetchNotifications().catch(() => {});
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const item = JSON.parse(ev.data) as NotificationItem;
-          setNotifications((prev) => [
-            { ...item, read_at: null, created_at: new Date().toISOString() },
-            ...prev.filter((p) => p.notification_id !== item.notification_id),
-          ]);
-        } catch {
-          // ignore malformed frames
-        }
-      };
-      ws.onclose = () => setWsConnected(false);
-    } catch {
-      setWsConnected(false);
-    }
-  }
+  const markReadMut = useMutation({
+    mutationFn: async (id: string) => {
+      await apiFetch(`/api/notifications/${id}/read`, { method: 'POST', token, onColdResume });
+      return id;
+    },
+    onMutate: async (id) => {
+      await queryClient.cancelQueries({ queryKey: ['notifications'] });
+      const prev = queryClient.getQueryData<NotificationSummary[]>(['notifications']);
+      const now = new Date().toISOString();
+      queryClient.setQueryData<NotificationSummary[]>(['notifications'], (old) =>
+        (old || []).map((n) => (n.notification_id === id ? { ...n, read_at: now } : n)),
+      );
+      return { prev };
+    },
+    onError: (_err, _id, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(['notifications'], ctx.prev);
+    },
+  });
+
+  const markAllReadMut = useMutation({
+    mutationFn: async () => {
+      await apiFetch('/api/notifications/read-all', { method: 'POST', token, onColdResume });
+    },
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ['notifications'] });
+      const prev = queryClient.getQueryData<NotificationSummary[]>(['notifications']);
+      const now = new Date().toISOString();
+      queryClient.setQueryData<NotificationSummary[]>(['notifications'], (old) =>
+        (old || []).map((n) => (n.read_at ? n : { ...n, read_at: now })),
+      );
+      return { prev };
+    },
+    onError: (_err, _v, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(['notifications'], ctx.prev);
+    },
+  });
 
   useEffect(() => {
-    fetchNotifications().catch(() => {});
-    connectWebSocket();
+    if (!WS_BASE_URL || !token) return;
+    let closed = false;
+    apiFetch<{ ticketId: string }>('/api/ws/ticket', { method: 'POST', token, onColdResume })
+      .then(({ ticketId }) => {
+        if (closed) return;
+        const ws = new WebSocket(`${WS_BASE_URL}?ticket=${encodeURIComponent(ticketId)}`);
+        wsRef.current = ws;
+        ws.onopen = () => setWsConnected(true);
+        ws.onmessage = () => {
+          queryClient.invalidateQueries({ queryKey: ['notifications'] });
+        };
+        ws.onclose = () => setWsConnected(false);
+      })
+      .catch(() => setWsConnected(false));
+
     return () => {
+      closed = true;
       wsRef.current?.close();
     };
   }, [token]);
 
-  useEffect(() => {
-    fetchPrefs().catch(() => {});
-  }, [workspaceId]);
-
-  async function markRead(id: string) {
-    await apiFetch(`/api/notifications/${id}/read`, { method: 'POST', token, onColdResume });
-    setNotifications((prev) => prev.map((n) => (n.notification_id === id ? { ...n, read_at: new Date().toISOString() } : n)));
-  }
-
-  async function markAllRead() {
-    await apiFetch('/api/notifications/read-all', { method: 'POST', token, onColdResume });
-    const now = new Date().toISOString();
-    setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: now })));
-  }
+  const prefs = prefsQ.data || { ws_enabled: true, email_enabled: true, push_enabled: true };
 
   async function togglePref(key: keyof typeof prefs) {
     const next = { ...prefs, [key]: !prefs[key] };
-    setPrefs(next);
+    queryClient.setQueryData(['notif-prefs', workspaceId], next);
     await apiFetch(`/api/workspaces/${workspaceId}/notification-preferences`, {
       method: 'PUT',
       token,
@@ -114,6 +124,7 @@ export function NotificationCenter({
     });
   }
 
+  const notifications = notifQ.data || [];
   const unreadCount = notifications.filter((n) => !n.read_at).length;
   const totalPages = Math.max(1, Math.ceil(notifications.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -126,7 +137,7 @@ export function NotificationCenter({
           Notification Center <span className="badge">{unreadCount} unread</span>
         </h3>
         <div className="row" style={{ fontSize: 13 }}>
-          <button type="button" className="secondary" disabled={unreadCount === 0} onClick={markAllRead}>
+          <button type="button" className="secondary" disabled={unreadCount === 0} onClick={() => markAllReadMut.mutate()}>
             Mark All Read
           </button>
           <span className="badge">WS: {wsConnected ? 'Live' : WS_BASE_URL ? 'Disconnected' : 'Local'}</span>
@@ -141,7 +152,9 @@ export function NotificationCenter({
           </label>
         </div>
       </div>
-      {notifications.length === 0 ? (
+      {notifQ.isLoading ? (
+        <TableSkeleton rows={5} />
+      ) : notifications.length === 0 ? (
         <span style={{ color: 'var(--muted)', fontSize: 13 }}>No notifications yet.</span>
       ) : (
         <table>
@@ -154,20 +167,44 @@ export function NotificationCenter({
             </tr>
           </thead>
           <tbody>
-            {pagedNotifs.map((n) => (
-              <tr key={n.notification_id} style={{ opacity: n.read_at ? 0.6 : 1 }}>
-                <td>{n.title}</td>
-                <td>{n.body}</td>
-                <td>{new Date(n.created_at).toLocaleString()}</td>
-                <td>
-                  {!n.read_at && (
-                    <button type="button" className="secondary" onClick={() => markRead(n.notification_id)}>
-                      Mark Read
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
+            {pagedNotifs.map((n) => {
+              const visual = getNotifVisual(n.type, n.title);
+              return (
+                <tr
+                  key={n.notification_id}
+                  className="notif-row-clickable"
+                  style={{ opacity: n.read_at ? 0.65 : 1 }}
+                  onClick={() => {
+                    if (!n.read_at) markReadMut.mutate(n.notification_id);
+                    onOpenNotification?.(n);
+                  }}
+                >
+                  <td>
+                    <div className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
+                      {!n.read_at && <span className="unread-dot" aria-label="Unread" />}
+                      <span aria-hidden="true">{visual.icon}</span>
+                      <span style={{ fontWeight: n.read_at ? 500 : 700 }}>{n.title}</span>
+                    </div>
+                  </td>
+                  <td>{n.body}</td>
+                  <td title={formatDateTime(n.created_at)}>{formatRelativeTime(n.created_at)}</td>
+                  <td>
+                    {!n.read_at && (
+                      <button
+                        type="button"
+                        className="secondary btn-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          markReadMut.mutate(n.notification_id);
+                        }}
+                      >
+                        Mark Read
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       )}
