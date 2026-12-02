@@ -1,8 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { NavLink, Route, Routes, useNavigate, useSearchParams } from 'react-router-dom';
 import { apiFetch } from './api/client';
 import { confirmSignUp, isCognitoConfigured, refreshSessionToken, signIn, signOut, signUp } from './auth/cognito';
 import { Sparkline } from './components/DashboardCharts';
+import { ToastContainer, getNotifVisual, type ToastItem } from './components/Toast';
+import { formatRelativeTime } from './utils/format';
 import {
   IconBell,
   IconDashboard,
@@ -84,6 +87,7 @@ function AcceptInvitePage({ token, onColdResume }: { token: string | null; onCol
 
 export default function App() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [jwt, setJwt] = useState<string | null>(() => localStorage.getItem('shm_jwt'));
   const [userEmail, setUserEmail] = useState<string>(() => localStorage.getItem('shm_email') || '');
   const [authMode, setAuthMode] = useState<'login' | 'signup' | 'confirm'>('login');
@@ -115,6 +119,82 @@ export default function App() {
   const [notifications, setNotifications] = useState<NotificationSummary[]>([]);
   const [overviewDays, setOverviewDays] = useState<number>(7);
   const [dashLoading, setDashLoading] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [bellOpen, setBellOpen] = useState(false);
+  const seenWsEventIdsRef = useRef<Set<string>>(new Set());
+  const bellRef = useRef<HTMLDivElement | null>(null);
+
+  const pushToast = useCallback((toast: ToastItem) => {
+    setToasts((prev) => [toast, ...prev.filter((t) => t.id !== toast.id)].slice(0, 3));
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const notifPrefsQ = useQuery({
+    queryKey: ['notif-prefs', activeWsId],
+    queryFn: async () => {
+      const res = await apiFetch<{ preferences: { ws_enabled: boolean; email_enabled: boolean; push_enabled: boolean } }>(
+        `/api/workspaces/${activeWsId}/notification-preferences`,
+        { token: jwt },
+      );
+      return res.preferences;
+    },
+    enabled: Boolean(jwt && activeWsId),
+  });
+
+  useEffect(() => {
+    if (!bellOpen) return;
+    function handleOutside(e: MouseEvent) {
+      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [bellOpen]);
+
+  const handleOpenNotification = useCallback(
+    (n: NotificationSummary) => {
+      setBellOpen(false);
+      if (!n.read_at && jwt) {
+        const now = new Date().toISOString();
+        setNotifications((prev) => prev.map((x) => (x.notification_id === n.notification_id ? { ...x, read_at: now } : x)));
+        queryClient.setQueryData<NotificationSummary[]>(['notifications'], (old) =>
+          (old || []).map((x) => (x.notification_id === n.notification_id ? { ...x, read_at: now } : x)),
+        );
+        apiFetch(`/api/notifications/${n.notification_id}/read`, { method: 'POST', token: jwt }).catch(() => {});
+      }
+      const targetWs = n.workspace_id || (n.metadata?.workspaceId as string | undefined);
+      if (targetWs && targetWs !== activeWsId && workspaces.some((w) => w.workspace_id === targetWs)) {
+        setActiveWsId(targetWs);
+      }
+      const upper = (n.type || '').toUpperCase();
+      if (
+        upper === 'INCIDENT_CREATED' ||
+        upper === 'INCIDENT_ASSIGNED' ||
+        upper === 'INCIDENT_MENTIONED' ||
+        upper === 'INCIDENT_ESCALATED' ||
+        upper === 'INCIDENT_RESOLVED'
+      ) {
+        const incId = n.metadata?.incidentId;
+        navigate(incId ? `/incidents?incidentId=${encodeURIComponent(String(incId))}` : '/incidents');
+        return;
+      }
+      if (upper === 'MONITOR_STATUS_CHANGED') {
+        const monId = n.metadata?.monitorId;
+        navigate(monId ? `/monitors?monitorId=${encodeURIComponent(String(monId))}` : '/monitors');
+        return;
+      }
+      if (upper === 'REPORT_GENERATED') {
+        navigate('/reports');
+        return;
+      }
+      navigate('/notifications');
+    },
+    [jwt, activeWsId, workspaces, queryClient, navigate],
+  );
 
   const activeWs = workspaces.find((w) => w.workspace_id === activeWsId) || null;
   const openIncidentCount = incidents.filter((i) => i.status !== 'resolved').length;
@@ -136,20 +216,37 @@ export default function App() {
 
   async function loadWorkspaceDetails(wsId: string, role?: string) {
     if (!jwt || !wsId) return;
-    const mRes = await apiFetch<{ members: Member[] }>(`/api/workspaces/${wsId}/members`, {
-      token: jwt,
-      onColdResume: setColdResuming,
-    });
+    const [mRes, iRes] = await Promise.all([
+      apiFetch<{ members: Member[] }>(`/api/workspaces/${wsId}/members`, { token: jwt, onColdResume: setColdResuming }),
+      role === 'owner' || role === 'admin'
+        ? apiFetch<{ invitations: Invitation[] }>(`/api/workspaces/${wsId}/invitations`, {
+            token: jwt,
+            onColdResume: setColdResuming,
+          })
+        : Promise.resolve({ invitations: [] as Invitation[] }),
+    ]);
     setMembers(mRes.members);
-    if (role === 'owner' || role === 'admin') {
-      const iRes = await apiFetch<{ invitations: Invitation[] }>(`/api/workspaces/${wsId}/invitations`, {
-        token: jwt,
-        onColdResume: setColdResuming,
-      });
-      setInvitations(iRes.invitations);
-    } else {
-      setInvitations([]);
-    }
+    setInvitations(iRes.invitations);
+  }
+
+  function prefetchWorkspaceTabs(wsId: string) {
+    if (!jwt || !wsId) return;
+    queryClient.prefetchQuery({
+      queryKey: ['services', wsId],
+      queryFn: async () => (await apiFetch<{ services: unknown[] }>(`/api/workspaces/${wsId}/services`, { token: jwt })).services,
+    });
+    queryClient.prefetchQuery({
+      queryKey: ['monitors', wsId],
+      queryFn: async () => (await apiFetch<{ monitors: MonitorSummary[] }>(`/api/workspaces/${wsId}/monitors`, { token: jwt })).monitors,
+    });
+    queryClient.prefetchQuery({
+      queryKey: ['incidents', wsId, '', ''],
+      queryFn: async () => (await apiFetch<{ incidents: IncidentSummary[] }>(`/api/workspaces/${wsId}/incidents?`, { token: jwt })).incidents,
+    });
+    queryClient.prefetchQuery({
+      queryKey: ['reports', wsId],
+      queryFn: async () => (await apiFetch<{ reports: unknown[] }>(`/api/workspaces/${wsId}/reports`, { token: jwt })).reports,
+    });
   }
 
   async function loadDashboardTelemetry(wsId: string, days: number) {
@@ -159,7 +256,7 @@ export default function App() {
       const [monRes, incRes, metRes, notifRes] = await Promise.all([
         apiFetch<{ monitors: MonitorSummary[] }>(`/api/workspaces/${wsId}/monitors`, { token: jwt, onColdResume: setColdResuming }),
         apiFetch<{ incidents: IncidentSummary[] }>(`/api/workspaces/${wsId}/incidents`, { token: jwt, onColdResume: setColdResuming }),
-        apiFetch<{ metrics: ReportMetricsSummary }>(`/api/workspaces/${wsId}/reports/metrics?days=${days}`, {
+        apiFetch<{ metrics: ReportMetricsSummary }>(`/api/workspaces/${wsId}/reports/metrics?periodDays=${days}`, {
           token: jwt,
           onColdResume: setColdResuming,
         }),
@@ -169,6 +266,9 @@ export default function App() {
       setIncidents(incRes.incidents || []);
       setMetrics(metRes.metrics || null);
       setNotifications(notifRes.notifications || []);
+      queryClient.setQueryData(['monitors', wsId], monRes.monitors || []);
+      queryClient.setQueryData(['incidents', wsId, '', ''], incRes.incidents || []);
+      queryClient.setQueryData(['notifications'], notifRes.notifications || []);
 
       const firstMonitor = (monRes.monitors || [])[0];
       if (firstMonitor) {
@@ -209,6 +309,7 @@ export default function App() {
     if (activeWs) {
       loadWorkspaceDetails(activeWs.workspace_id, activeWs.role).catch((e) => setError((e as Error).message));
       loadDashboardTelemetry(activeWs.workspace_id, overviewDays).catch((e) => setError((e as Error).message));
+      prefetchWorkspaceTabs(activeWs.workspace_id);
     } else {
       setMembers([]);
       setInvitations([]);
@@ -233,12 +334,50 @@ export default function App() {
         ws = new WebSocket(`${wsBase}?ticket=${encodeURIComponent(ticketId)}`);
         ws.onmessage = (ev) => {
           try {
-            const item = JSON.parse(ev.data) as NotificationSummary;
-            if (!item?.notification_id) return;
+            const raw = JSON.parse(ev.data) as Record<string, unknown>;
+            const notifId = (raw.notification_id || raw.notificationId) as string | undefined;
+            if (!notifId) return;
+            const wsId = (raw.workspace_id || raw.workspaceId) as string | undefined;
+            const item: NotificationSummary = {
+              notification_id: notifId,
+              workspace_id: wsId,
+              type: String(raw.type || ''),
+              title: String(raw.title || ''),
+              body: String(raw.body || ''),
+              metadata: (raw.metadata as NotificationSummary['metadata']) || null,
+              read_at: (raw.read_at as string | null) ?? null,
+              created_at: (raw.created_at as string) || new Date().toISOString(),
+            };
+            const dedupKey = String((item.metadata?.eventId as string | undefined) || item.notification_id);
+            const isNewEvent = !seenWsEventIdsRef.current.has(dedupKey);
+            seenWsEventIdsRef.current.add(dedupKey);
+
             setNotifications((prev) =>
               prev.some((n) => n.notification_id === item.notification_id) ? prev : [item, ...prev],
             );
+            queryClient.invalidateQueries({ queryKey: ['notifications'] });
+
+            const targetWsId = wsId || activeWsId;
+            const cachedPrefs = targetWsId
+              ? queryClient.getQueryData<{ ws_enabled: boolean }>(['notif-prefs', targetWsId])
+              : notifPrefsQ.data;
+            const wsAllowed = cachedPrefs ? cachedPrefs.ws_enabled : notifPrefsQ.data?.ws_enabled ?? true;
+            if (isNewEvent && wsAllowed) {
+              const visual = getNotifVisual(item.type, item.title);
+              pushToast({
+                id: dedupKey,
+                type: item.type,
+                title: item.title,
+                body: item.body,
+                tone: visual.tone,
+                notification: item,
+              });
+            }
+
             if (activeWsId) {
+              queryClient.invalidateQueries({ queryKey: ['incidents', activeWsId] });
+              queryClient.invalidateQueries({ queryKey: ['monitors', activeWsId] });
+              queryClient.invalidateQueries({ queryKey: ['report-metrics', activeWsId] });
               loadDashboardTelemetry(activeWsId, overviewDays).catch(() => {});
             }
           } catch {
@@ -453,16 +592,16 @@ export default function App() {
                     <IconWorkspaces />
                     <span>Workspaces</span>
                   </NavLink>
-                  <NavLink to="/monitors" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                  <NavLink to="/monitors" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onMouseEnter={() => activeWsId && prefetchWorkspaceTabs(activeWsId)} onClick={() => setSidebarOpen(false)}>
                     <IconMonitors />
                     <span>Monitors</span>
                   </NavLink>
-                  <NavLink to="/incidents" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                  <NavLink to="/incidents" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onMouseEnter={() => activeWsId && prefetchWorkspaceTabs(activeWsId)} onClick={() => setSidebarOpen(false)}>
                     <IconIncidents />
                     <span>Incidents</span>
                     {openIncidentCount > 0 && <span className="nav-badge">{openIncidentCount}</span>}
                   </NavLink>
-                  <NavLink to="/reports" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onClick={() => setSidebarOpen(false)}>
+                  <NavLink to="/reports" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} onMouseEnter={() => activeWsId && prefetchWorkspaceTabs(activeWsId)} onClick={() => setSidebarOpen(false)}>
                     <IconReports />
                     <span>Reports</span>
                   </NavLink>
@@ -533,15 +672,65 @@ export default function App() {
                       ))}
                     </select>
 
-                    <button
-                      type="button"
-                      className="icon-bell-btn"
-                      onClick={() => navigate('/notifications')}
-                      aria-label="Notifications"
-                    >
-                      <IconBell size={17} />
-                      {unreadNotifCount > 0 && <span className="bell-count">{unreadNotifCount}</span>}
-                    </button>
+                    <div className="bell-wrapper" ref={bellRef}>
+                      <button
+                        type="button"
+                        className="icon-bell-btn"
+                        onClick={() => setBellOpen((v) => !v)}
+                        aria-label="Notifications"
+                        aria-expanded={bellOpen}
+                      >
+                        <IconBell size={17} />
+                        {unreadNotifCount > 0 && <span className="bell-count">{unreadNotifCount}</span>}
+                      </button>
+                      {bellOpen && (
+                        <div className="bell-dropdown" role="menu">
+                          <div className="row between" style={{ padding: '6px 8px 8px', borderBottom: '1px solid var(--border)', marginBottom: 4 }}>
+                            <strong style={{ fontSize: 13 }}>Notifications ({unreadNotifCount} unread)</strong>
+                            <button
+                              type="button"
+                              className="link-btn"
+                              style={{ fontSize: 12, padding: 0 }}
+                              onClick={() => {
+                                setBellOpen(false);
+                                navigate('/notifications');
+                              }}
+                            >
+                              View all
+                            </button>
+                          </div>
+                          {notifications.length === 0 ? (
+                            <div style={{ padding: 12, fontSize: 13, color: 'var(--muted)' }}>No notifications yet.</div>
+                          ) : (
+                            notifications.slice(0, 6).map((n) => {
+                              const visual = getNotifVisual(n.type, n.title);
+                              return (
+                                <div
+                                  key={n.notification_id}
+                                  className="bell-dropdown-item"
+                                  style={{ opacity: n.read_at ? 0.65 : 1 }}
+                                  onClick={() => handleOpenNotification(n)}
+                                >
+                                  <span style={{ fontSize: 15 }} aria-hidden="true">{visual.icon}</span>
+                                  <div style={{ flex: 1, minWidth: 0 }}>
+                                    <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+                                      {!n.read_at && <span className="unread-dot" />}
+                                      <span style={{ fontSize: 12.5, fontWeight: n.read_at ? 500 : 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {n.title}
+                                      </span>
+                                    </div>
+                                    <div className="helper-text" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      {n.body}
+                                    </div>
+                                    <div className="helper-text">{formatRelativeTime(n.created_at)}</div>
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
 
                     <div className="user-pill">
                       <span className="user-avatar">{initials}</span>
@@ -617,6 +806,9 @@ export default function App() {
                             token={jwt}
                             onColdResume={setColdResuming}
                             onError={setError}
+                            onNotFound={(msg) =>
+                              pushToast({ id: crypto.randomUUID(), type: 'ERROR', title: 'Monitor', body: msg, tone: 'danger' })
+                            }
                           />
                         ) : (
                           <div className="card">Select or create a workspace to manage monitors.</div>
@@ -634,6 +826,9 @@ export default function App() {
                             members={members}
                             onColdResume={setColdResuming}
                             onError={setError}
+                            onNotFound={(msg) =>
+                              pushToast({ id: crypto.randomUUID(), type: 'ERROR', title: 'Incident', body: msg, tone: 'danger' })
+                            }
                           />
                         ) : (
                           <div className="card">Select or create a workspace to manage incidents.</div>
@@ -664,6 +859,7 @@ export default function App() {
                             workspaceId={activeWs.workspace_id}
                             token={jwt}
                             onColdResume={setColdResuming}
+                            onOpenNotification={handleOpenNotification}
                           />
                         ) : (
                           <div className="card">Select or create a workspace to view notifications.</div>
@@ -685,6 +881,13 @@ export default function App() {
                     />
                     <Route path="/accept-invite" element={<AcceptInvitePage token={jwt} onColdResume={setColdResuming} />} />
                   </Routes>
+                <ToastContainer
+                  toasts={toasts}
+                  onDismiss={dismissToast}
+                  onSelect={(t) => {
+                    if (t.notification) handleOpenNotification(t.notification);
+                  }}
+                />
                 </main>
               </div>
             </div>

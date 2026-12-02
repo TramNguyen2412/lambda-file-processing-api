@@ -17,6 +17,7 @@ export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promi
   const { token, onColdResume, headers, ...rest } = options;
   const correlationId = crypto.randomUUID();
   const maxAttempts = 2;
+  const t0 = performance.now();
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -38,6 +39,9 @@ export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promi
 
       onColdResume?.(false);
       const data = await res.json().catch(() => ({}));
+      if (import.meta.env.DEV) {
+        console.debug(`[SHM API] ${rest.method || 'GET'} ${path} -> ${res.status} (${Math.round(performance.now() - t0)} ms)`);
+      }
       if (!res.ok) {
         const msg = (data as { error?: { message?: string } })?.error?.message || `HTTP ${res.status}`;
         throw new Error(msg);

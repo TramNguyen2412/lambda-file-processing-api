@@ -33,11 +33,16 @@ export interface MonitorSummary {
   name: string;
   url: string;
   http_method: string;
+  expected_status_codes?: number[];
   interval_seconds: number;
   timeout_ms: number;
+  failure_threshold?: number;
+  recovery_threshold?: number;
   monitor_status: 'active' | 'paused';
   health_state: 'unknown' | 'up' | 'degraded' | 'down' | 'maintenance';
   last_checked_at: string | null;
+  last_response_ms?: number | null;
+  uptime_24h?: number | null;
 }
 
 export interface CheckResultSummary {
@@ -75,11 +80,24 @@ export interface ReportMetricsSummary {
   mttrMinutes: number | null;
 }
 
+export interface NotificationMetadata {
+  incidentId?: string;
+  monitorId?: string;
+  reportId?: string;
+  workspaceId?: string;
+  eventId?: string;
+  severity?: string;
+  newState?: string;
+  [key: string]: unknown;
+}
+
 export interface NotificationSummary {
   notification_id: string;
+  workspace_id?: string;
   type: string;
   title: string;
   body: string;
+  metadata?: NotificationMetadata | null;
   read_at: string | null;
   created_at: string;
 }
