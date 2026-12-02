@@ -218,7 +218,13 @@ export function createIncidentApiHandler(getPoolFn: () => Promise<PoolLike> = ge
           return errorResponse(404, 'NOT_FOUND', 'Incident not found', correlationId);
         }
         const [eventsRes, commentsRes, assignRes] = await Promise.all([
-          pool.query(`SELECT * FROM incident_events WHERE incident_id = $1 ORDER BY created_at ASC`, [incidentId]),
+          pool.query(
+            `SELECT ie.*, u.email AS actor_email, u.display_name AS actor_name
+             FROM incident_events ie
+             LEFT JOIN users u ON u.user_id = ie.actor_id
+             WHERE ie.incident_id = $1 ORDER BY ie.created_at ASC`,
+            [incidentId],
+          ),
           pool.query(
             `SELECT c.*, u.email AS author_email, u.display_name AS author_name
              FROM incident_comments c

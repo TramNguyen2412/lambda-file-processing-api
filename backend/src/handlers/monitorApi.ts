@@ -116,11 +116,31 @@ export function createMonitorApiHandler(
       if (path === `/api/workspaces/${workspaceId}/monitors`) {
         if (method === 'GET') {
           const res = await pool.query(
-            `SELECT m.*, s.name AS service_name
+            `SELECT m.*, s.name AS service_name,
+                    lc.response_ms AS last_response_ms,
+                    u24.uptime_24h
              FROM monitors m
              JOIN services s ON s.service_id = m.service_id AND s.workspace_id = m.workspace_id
+             LEFT JOIN LATERAL (
+               SELECT response_ms
+               FROM health_check_results hcr
+               WHERE hcr.workspace_id = m.workspace_id AND hcr.monitor_id = m.monitor_id
+               ORDER BY hcr.checked_at DESC
+               LIMIT 1
+             ) lc ON TRUE
+             LEFT JOIN LATERAL (
+               SELECT CASE WHEN COUNT(*) FILTER (WHERE status != 'in_maintenance') = 0 THEN NULL
+                           ELSE ROUND((COUNT(*) FILTER (WHERE status = 'success')::numeric * 100.0) /
+                                      COUNT(*) FILTER (WHERE status != 'in_maintenance'), 1)::float8
+                      END AS uptime_24h
+               FROM health_check_results hcr
+               WHERE hcr.workspace_id = m.workspace_id
+                 AND hcr.monitor_id = m.monitor_id
+                 AND hcr.checked_at >= NOW() - INTERVAL '24 hours'
+             ) u24 ON TRUE
              WHERE m.workspace_id = $1
-             ORDER BY m.created_at DESC`,
+             ORDER BY m.created_at DESC
+             LIMIT 100`,
             [workspaceId],
           );
           return jsonResponse(200, { monitors: res.rows }, correlationId);

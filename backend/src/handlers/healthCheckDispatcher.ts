@@ -61,7 +61,11 @@ export function createHealthCheckDispatcherHandler(
          SET in_flight = TRUE,
              dispatch_lease_token = $1,
              last_dispatched_at = NOW(),
-             next_check_at = NOW() + (m.interval_seconds || ' seconds')::interval,
+             next_check_at = CASE
+               WHEN m.next_check_at + (m.interval_seconds || ' seconds')::interval > NOW() + INTERVAL '10 seconds'
+                 THEN m.next_check_at + (m.interval_seconds || ' seconds')::interval
+               ELSE NOW() + (GREATEST(m.interval_seconds - 5, 10) || ' seconds')::interval
+             END,
              updated_at = NOW()
          FROM due
          WHERE m.monitor_id = due.monitor_id

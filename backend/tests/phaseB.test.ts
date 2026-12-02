@@ -88,9 +88,11 @@ test('healthCheckDispatcher compensates SQS SendMessageBatch partial failures', 
   const m2 = crypto.randomUUID();
   let compensatedIds: string[] = [];
 
+  let capturedDispatchSql = '';
   const client = {
     query: async <T extends QueryResultRow = QueryResultRow>(text: string): Promise<QueryResult<T>> => {
       if (text.includes('WITH due AS')) {
+        capturedDispatchSql = text;
         return okResult([
           { monitor_id: m1, workspace_id: 'ws-1' },
           { monitor_id: m2, workspace_id: 'ws-1' },
@@ -120,6 +122,8 @@ test('healthCheckDispatcher compensates SQS SendMessageBatch partial failures', 
   assert.equal(res.enqueued, 1);
   assert.equal(res.compensated, 1);
   assert.deepEqual(compensatedIds, [m2]);
+  assert.ok(capturedDispatchSql.includes('m.next_check_at +'));
+  assert.ok(capturedDispatchSql.includes('GREATEST(m.interval_seconds - 5, 10)'));
 });
 
 test('healthCheckWorker fences stale leaseToken, resets counters in maintenance, and sets cooldown on recovery', async () => {
@@ -294,4 +298,70 @@ test('outboxPublisher, auditConsumer, and summaryConsumer enforce idempotency an
   await createSummaryConsumerHandler(async () => pool)(sqsEvent);
   assert.equal(auditCount, 1);
   assert.equal(summaryChecks, 1);
+});
+
+test('monitorApi list computes uptime_24h over 24h window excluding in_maintenance and handles no checks', async () => {
+  const wsId = crypto.randomUUID();
+  let capturedListSql = '';
+
+  const now = Date.now();
+  const sampleChecks = [
+    // monitor-1: 1 failed check 30h ago (ignored), 2 success within 24h, 1 in_maintenance within 24h => 100%
+    { monitor_id: 'm-1', checked_at: now - 30 * 3600_000, status: 'failure', response_ms: 900 },
+    { monitor_id: 'm-1', checked_at: now - 2 * 3600_000, status: 'success', response_ms: 120 },
+    { monitor_id: 'm-1', checked_at: now - 1 * 3600_000, status: 'success', response_ms: 110 },
+    { monitor_id: 'm-1', checked_at: now - 0.5 * 3600_000, status: 'in_maintenance', response_ms: null },
+    // monitor-2: new monitor with no checks => null
+    // monitor-3: only in_maintenance checks => null
+    { monitor_id: 'm-3', checked_at: now - 1 * 3600_000, status: 'in_maintenance', response_ms: null },
+  ];
+
+  const computeUptime24h = (monitorId: string): number | null => {
+    const cutoff = now - 24 * 3600_000;
+    const recent = sampleChecks.filter((c) => c.monitor_id === monitorId && c.checked_at >= cutoff);
+    const effective = recent.filter((c) => c.status !== 'in_maintenance');
+    if (effective.length === 0) return null;
+    const ok = effective.filter((c) => c.status === 'success').length;
+    return Math.round((ok * 1000) / effective.length) / 10;
+  };
+
+  const pool: PoolLike = {
+    connect: async () => ({ query: async () => okResult(), release: () => {} }) as unknown as PoolClient,
+    query: async <T extends QueryResultRow = QueryResultRow>(text: string): Promise<QueryResult<T>> => {
+      const sql = text.replace(/\s+/g, ' ').trim();
+      if (sql.startsWith('INSERT INTO users')) return okResult();
+      if (sql.startsWith('SELECT role FROM workspace_members')) return okResult([{ role: 'viewer' } as unknown as T]);
+      if (sql.includes('FROM monitors m') && sql.includes('u24.uptime_24h')) {
+        capturedListSql = sql;
+        return okResult([
+          { monitor_id: 'm-1', name: 'Older24h', last_response_ms: 110, uptime_24h: computeUptime24h('m-1') },
+          { monitor_id: 'm-2', name: 'NewMonitor', last_response_ms: null, uptime_24h: computeUptime24h('m-2') },
+          { monitor_id: 'm-3', name: 'OnlyMaint', last_response_ms: null, uptime_24h: computeUptime24h('m-3') },
+        ] as unknown as T[]);
+      }
+      return okResult();
+    },
+  };
+
+  const handler = createMonitorApiHandler(async () => pool);
+  const res = await handler({
+    rawPath: `/api/workspaces/${wsId}/monitors`,
+    pathParameters: { workspaceId: wsId },
+    headers: {},
+    requestContext: {
+      requestId: 'r-list',
+      http: { method: 'GET' },
+      authorizer: { jwt: { claims: { sub: 'u1', email: 'u1@example.com' } } },
+    },
+  } as unknown as APIGatewayProxyEventV2WithJWTAuthorizer);
+
+  assert.equal(res.statusCode, 200);
+  assert.ok(capturedListSql.includes("INTERVAL '24 hours'"));
+  assert.ok(capturedListSql.includes("status != 'in_maintenance'"));
+  assert.ok(!capturedListSql.includes('ORDER BY hcr.checked_at DESC LIMIT 100'));
+
+  const body = JSON.parse(res.body!) as { monitors: Array<{ monitor_id: string; uptime_24h: number | null }> };
+  assert.equal(body.monitors.find((m) => m.monitor_id === 'm-1')?.uptime_24h, 100);
+  assert.equal(body.monitors.find((m) => m.monitor_id === 'm-2')?.uptime_24h, null);
+  assert.equal(body.monitors.find((m) => m.monitor_id === 'm-3')?.uptime_24h, null);
 });

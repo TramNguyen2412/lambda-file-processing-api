@@ -30,11 +30,24 @@ export function extractAuthUser(event: APIGatewayProxyEventV2WithJWTAuthorizer):
   return { userId: sub, email, displayName: name };
 }
 
+const ensuredUserCache = new Map<string, { email: string; displayName: string; cachedAt: number }>();
+const ENSURE_USER_TTL_MS = 5 * 60_000;
+
 /**
  * Idempotently ensures the authenticated Cognito user exists in Aurora `users`.
- * Used at the API layer instead of synchronous Aurora calls inside Cognito triggers (5s timeout).
+ * Skips redundant DB writes on warm invocations when user metadata has not changed.
  */
 export async function ensureUser(db: DbLike, user: AuthUser): Promise<void> {
+  const now = Date.now();
+  const cached = ensuredUserCache.get(user.userId);
+  if (
+    cached &&
+    cached.email === user.email &&
+    cached.displayName === user.displayName &&
+    now - cached.cachedAt < ENSURE_USER_TTL_MS
+  ) {
+    return;
+  }
   await db.query(
     `INSERT INTO users (user_id, email, display_name)
      VALUES ($1, $2, $3)
@@ -44,6 +57,7 @@ export async function ensureUser(db: DbLike, user: AuthUser): Promise<void> {
            updated_at = NOW()`,
     [user.userId, user.email, user.displayName],
   );
+  ensuredUserCache.set(user.userId, { email: user.email, displayName: user.displayName, cachedAt: now });
 }
 
 export async function getWorkspaceRole(

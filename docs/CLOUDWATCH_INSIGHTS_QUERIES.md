@@ -41,3 +41,33 @@ fields @timestamp, level, message, reportId, claimedSchedules, enqueued, paused,
 | sort @timestamp desc
 | limit 50
 ```
+
+## 6. Lambda p50 / p95 Duration by Function
+```sql
+filter @type = "REPORT"
+| stats count() as invocations,
+        pct(@duration, 50) as p50_ms,
+        pct(@duration, 95) as p95_ms,
+        max(@duration) as max_ms
+  by @log
+| sort p95_ms desc
+```
+
+## 7. Cold Start Rate (`Init Duration`)
+```sql
+filter @type = "REPORT"
+| stats count() as total,
+        sum(ispresent(@initDuration)) as cold_starts,
+        (sum(ispresent(@initDuration)) / count()) * 100 as cold_start_pct,
+        avg(@initDuration) as avg_init_ms
+  by @log
+| sort cold_start_pct desc
+```
+
+## 8. Top Slow DB Queries (`Slow DB query`)
+```sql
+fields @timestamp, @logStream, queryMs, sqlTag
+| filter message = "Slow DB query"
+| sort queryMs desc
+| limit 50
+```
