@@ -1442,6 +1442,14 @@ Resources:
             Method: POST
             Auth:
               Authorizer: CognitoJwtAuth
+        DeleteEscalationPolicy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/workspaces/{workspaceId}/escalation-policies/{policyId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoJwtAuth
 
   MaintenanceRole:
     Type: AWS::IAM::Role

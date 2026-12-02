@@ -74,6 +74,19 @@ export function createIncidentApiHandler(getPoolFn: () => Promise<PoolLike> = ge
         }
       }
 
+      if (path.startsWith(`/api/workspaces/${workspaceId}/escalation-policies/`) && method === 'DELETE') {
+        if (!hasMinimumRole(role, 'admin')) {
+          return errorResponse(403, 'FORBIDDEN', 'Only owners and admins can delete escalation policies', correlationId);
+        }
+        const policyId = event.pathParameters?.policyId || path.split('/').pop();
+        const res = await pool.query(
+          `DELETE FROM escalation_policies WHERE workspace_id = $1 AND policy_id = $2 RETURNING policy_id`,
+          [workspaceId, policyId],
+        );
+        if (!res.rows[0]) return errorResponse(404, 'NOT_FOUND', 'Escalation policy not found', correlationId);
+        return jsonResponse(200, { deleted: true, policyId }, correlationId);
+      }
+
       // ===== INCIDENTS LIST & CREATE =====
       if (path === `/api/workspaces/${workspaceId}/incidents`) {
         if (method === 'GET') {
