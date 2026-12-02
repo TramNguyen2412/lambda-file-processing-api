@@ -1,7 +1,6 @@
 # Báo cáo Thực nghiệm & Kiến trúc Hệ thống: Service Health & Incident Management Platform (SHM)
 
 > **Dự án:** Service Health & Incident Management Platform (SHM)  
-> **Đối tượng xem xét:** Báo cáo kỹ thuật phục vụ review cùng Mentor  
 > **Nền tảng & Runtime:** AWS Serverless (`ap-southeast-2`), Node.js 24 (`nodejs24.x`), TypeScript, React 18 + Vite, Kotlin Android, Amazon Aurora PostgreSQL Serverless v2  
 > **Trạng thái tổng thể:** Đã hoàn thiện mã nguồn, triển khai trên AWS (`ap-southeast-2`, Account `963348789774`), kiểm thử đơn vị (`20/20` PASS), build Frontend & Android APK thành công, và kiểm thử live E2E trên AWS.
 
