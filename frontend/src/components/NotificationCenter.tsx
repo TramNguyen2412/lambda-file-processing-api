@@ -182,7 +182,7 @@ export function NotificationCenter({
                   <td>
                     <div className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
                       {!n.read_at && <span className="unread-dot" aria-label="Unread" />}
-                      <span aria-hidden="true">{visual.icon}</span>
+                      <span className={`notif-tag notif-tag-${visual.tone}`}>{visual.label}</span>
                       <span style={{ fontWeight: n.read_at ? 500 : 700 }}>{n.title}</span>
                     </div>
                   </td>

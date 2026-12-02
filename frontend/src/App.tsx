@@ -711,7 +711,7 @@ export default function App() {
                                   style={{ opacity: n.read_at ? 0.65 : 1 }}
                                   onClick={() => handleOpenNotification(n)}
                                 >
-                                  <span style={{ fontSize: 15 }} aria-hidden="true">{visual.icon}</span>
+                                  <span className={`notif-tag notif-tag-${visual.tone}`}>{visual.label}</span>
                                   <div style={{ flex: 1, minWidth: 0 }}>
                                     <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
                                       {!n.read_at && <span className="unread-dot" />}

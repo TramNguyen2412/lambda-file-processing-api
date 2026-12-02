@@ -1400,3 +1400,34 @@ button.btn-xs {
   background: #f1f5f9;
   color: var(--text);
 }
+
+.notif-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.notif-tag-danger {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.notif-tag-warning {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
+.notif-tag-success {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.notif-tag-info {
+  background: #dbeafe;
+  color: #1d4ed8;
+}

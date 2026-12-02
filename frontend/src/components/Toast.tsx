@@ -10,19 +10,20 @@ export interface ToastItem {
   notification?: NotificationSummary;
 }
 
-export function getNotifVisual(type: string, title = ''): { icon: string; tone: ToastItem['tone'] } {
+export function getNotifVisual(type: string, title = ''): { label: string; tone: ToastItem['tone'] } {
   const upper = type.toUpperCase();
-  if (upper === 'INCIDENT_RESOLVED') return { icon: '✅', tone: 'success' };
-  if (upper === 'INCIDENT_ESCALATED') return { icon: '🚨', tone: 'danger' };
-  if (upper === 'INCIDENT_CREATED') return { icon: '🔥', tone: 'danger' };
-  if (upper === 'INCIDENT_ASSIGNED' || upper === 'INCIDENT_MENTIONED') return { icon: '💬', tone: 'warning' };
+  if (upper === 'INCIDENT_RESOLVED') return { label: 'RESOLVED', tone: 'success' };
+  if (upper === 'INCIDENT_ESCALATED') return { label: 'ESCALATED', tone: 'danger' };
+  if (upper === 'INCIDENT_CREATED') return { label: 'INCIDENT', tone: 'danger' };
+  if (upper === 'INCIDENT_ASSIGNED') return { label: 'ASSIGNED', tone: 'warning' };
+  if (upper === 'INCIDENT_MENTIONED') return { label: 'MENTION', tone: 'warning' };
   if (upper === 'MONITOR_STATUS_CHANGED') {
     const isUp = title.toLowerCase().includes('up');
-    return { icon: isUp ? '🟢' : '⚠️', tone: isUp ? 'success' : 'warning' };
+    return { label: 'MONITOR', tone: isUp ? 'success' : 'warning' };
   }
-  if (upper === 'REPORT_GENERATED') return { icon: '📊', tone: 'info' };
-  if (upper === 'ERROR') return { icon: '⚠️', tone: 'danger' };
-  return { icon: '🔔', tone: 'info' };
+  if (upper === 'REPORT_GENERATED') return { label: 'REPORT', tone: 'info' };
+  if (upper === 'ERROR') return { label: 'ERROR', tone: 'danger' };
+  return { label: 'INFO', tone: 'info' };
 }
 
 function SingleToast({
@@ -61,8 +62,8 @@ function SingleToast({
         }
       }}
     >
-      <span className="toast-icon" aria-hidden="true">
-        {getNotifVisual(toast.type, toast.title).icon}
+      <span className={`notif-tag notif-tag-${toast.tone}`}>
+        {getNotifVisual(toast.type, toast.title).label}
       </span>
       <div className="toast-content">
         <div className="toast-title">{toast.title}</div>

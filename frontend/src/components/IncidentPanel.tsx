@@ -566,14 +566,15 @@ export function IncidentPanel({
                     <td>{inc.acknowledged_at ? 'Yes' : 'No'}</td>
                     <td>{formatDateTime(inc.created_at)}</td>
                     <td>
-                      <div className="row">
-                        <button type="button" className="secondary" onClick={() => setSelected(inc)}>Timeline</button>
+                      <div className="table-actions">
+                        <button type="button" className="secondary btn-xs" onClick={() => setSelected(inc)}>Timeline</button>
                         {canRespond && !inc.acknowledged_at && inc.status !== 'resolved' && (
-                          <button type="button" onClick={() => ackMut.mutate(inc)}>Ack</button>
+                          <button type="button" className="btn-xs" onClick={() => ackMut.mutate(inc)}>Ack</button>
                         )}
                         {canRespond && inc.status !== 'resolved' && (
                           <button
                             type="button"
+                            className="btn-xs"
                             style={{ background: '#059669', borderColor: '#059669' }}
                             onClick={() => statusMut.mutate({ inc, status: 'resolved' })}
                           >
