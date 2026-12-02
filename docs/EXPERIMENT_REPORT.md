@@ -1,303 +1,284 @@
-# Báo cáo Thực nghiệm & Kiến trúc Hệ thống: Service Health & Incident Management Platform (SHM)
+# Báo cáo Kiến trúc & Luồng Nghiệp vụ Hệ thống: Service Health & Incident Management Platform (SHM)
 
 > **Dự án:** Service Health & Incident Management Platform (SHM)  
-> **Nền tảng & Runtime:** AWS Serverless (`ap-southeast-2`), Node.js 24 (`nodejs24.x`), TypeScript, React 18 + Vite, Kotlin Android, Amazon Aurora PostgreSQL Serverless v2  
-> **Trạng thái tổng thể:** Đã hoàn thiện mã nguồn, triển khai trên AWS (`ap-southeast-2`, Account `963348789774`), kiểm thử đơn vị (`20/20` PASS), build Frontend & Android APK thành công, và kiểm thử live E2E trên AWS.
+> **Nền tảng:** AWS Serverless (`ap-southeast-2`), Node.js 24, TypeScript, React 18 + Vite, Kotlin Android, Aurora PostgreSQL Serverless v2  
+> **Mục tiêu tài liệu:** Giải thích cách toàn bộ hệ thống SHM vận hành thông qua **các luồng nghiệp vụ thực tế từ đầu đến cuối**, lý do từng AWS service xuất hiện, và trạng thái kiểm thử thực tế trên AWS.
 
 ---
 
-## 1. Tóm tắt điều hành (Executive Summary)
+## Phần 1 — Tổng quan Hệ thống (System Overview)
 
-**Service Health & Incident Management Platform (SHM)** là nền tảng giám sát sức khỏe dịch vụ (uptime/latency) và quản lý sự cố (Incident Management) đa người dùng (multi-tenant) được xây dựng trên kiến trúc **AWS Serverless**.
+### 1.1. SHM giải quyết bài toán gì?
+Khi một công ty vận hành nhiều dịch vụ hoặc API (ví dụ API thanh toán `Payment API`, cổng đăng nhập, webhook đối tác), làm sao biết ngay lập tức khi một API bị chậm, trả lỗi `HTTP 500`, hoặc sập hoàn toàn — trước khi khách hàng gọi điện phàn nàn? Và khi sự cố xảy ra, làm sao gom các lần lỗi liên tiếp thành **một sự cố duy nhất** để cả đội kỹ thuật phối hợp xử lý, nhận thông báo trên Web/Email/Điện thoại, và công khai trạng thái cho người dùng?
 
-### Vấn đề giải quyết & Khả năng chính
-Các hệ thống API phân tán cần phát hiện sớm khi dịch vụ bên ngoài bị chậm hoặc ngừng hoạt động, tự động mở sự cố mà không tạo cảnh báo trùng lặp, điều phối xử lý theo vai trò nhóm, thông báo đa kênh kịp thời, và công bố trạng thái minh bạch cho người dùng cuối. SHM giải quyết bài toán này với các năng lực chính:
-- **Quản lý Workspace & Phân quyền RBAC:** Cô lập dữ liệu giữa các tổ chức/nhóm với 4 vai trò (`owner`, `admin`, `responder`, `viewer`), xác thực qua **Amazon Cognito** và lời mời qua **Amazon SES**.
-- **Giám sát định kỳ & Bảo vệ SSRF:** Kiểm tra các endpoint HTTP/HTTPS theo các chu kỳ được hỗ trợ (`60, 180, 300, 600, 900` giây) qua **EventBridge Scheduler → SQS → Lambda**, chặn toàn bộ dải IP nội bộ/loopback/metadata (`169.254.169.254`) và pin IP khi kết nối.
-- **Phát hiện & Vòng đời Sự cố:** Tự động mở sự cố khi lỗi vượt ngưỡng (tôn trọng lịch bảo trì Maintenance Windows), hỗ trợ Acknowledge, Assign, Comment (`@mention`), Public Update, Escalation Policy, và Resolve.
-- **Thông báo đa kênh theo Transactional Outbox:** Ghi sự kiện vào `outbox`, phát qua **SNS → SQS** tới **API Gateway WebSocket** (realtime web), **Amazon SES** (email), và **SNS Platform Application → Firebase Cloud Messaging (FCM)** (push notification trên Android).
-- **Báo cáo độ tin cậy & Public Status Page:** Tính toán Uptime %, P95 latency, MTTA, MTTR; xuất báo cáo CSV/XLSX bất đồng bộ lên **Amazon S3**; cung cấp trang trạng thái công khai không cần đăng nhập qua **CloudFront**.
+**SHM** giải quyết trọn vẹn bài toán đó theo mô hình SaaS đa người dùng (multi-tenant).
 
----
+### 1.2. Phạm vi hệ thống (Ranh giới rất quan trọng)
+- **SHM chỉ giám sát các API/dịch vụ bên ngoài đã tồn tại** (bằng cách gửi HTTP/HTTPS request định kỳ tới URL của chúng).
+- **SHM không tạo ra, không host, và không tự sửa chữa mã nguồn của các API bên ngoài đó.** Ví dụ: khi `Payment API` trả `HTTP 500`, SHM ghi nhận lỗi, mở Incident và báo cho kỹ sư trực để họ tự vào sửa `Payment API`.
 
-## 2. Yêu cầu nghiệp vụ & Tổng quan hệ thống
-
-> **Phạm vi giám sát:** SHM **chỉ giám sát các API/dịch vụ bên ngoài đã tồn tại** (thông qua HTTP/HTTPS health check). SHM không tự tạo, host hay tự sửa chữa mã nguồn của các dịch vụ đích đó.
-
-### Các khái niệm nghiệp vụ cốt lõi
-| Khái niệm | Ý nghĩa & Vai trò trong SHM |
-|---|---|
-| **User & Workspace** | Người dùng đăng nhập qua Cognito. Mỗi **Workspace** là một không gian làm việc độc lập chứa dịch vụ, monitor, sự cố và thành viên riêng biệt. |
-| **External Service** | Đại diện cho một hệ thống/API bên ngoài thuộc Workspace (ví dụ `Payment API`), có thể đánh dấu `is_public = true` để hiện trên Public Status Page. |
-| **Monitor** | Cấu hình kiểm tra gắn với một Service: URL đích, HTTP method (`GET`/`HEAD`/`POST`), mã HTTP kỳ vọng (`200`), chu kỳ (`60, 180, 300, 600, 900` giây), timeout (`1,000`–`15,000` ms), ngưỡng lỗi (`failure_threshold`) và ngưỡng hồi phục (`recovery_threshold`). |
-| **Health Check Result** | Kết quả của **mỗi lần đo đơn lẻ** (thành công/thất bại/timeout, mã HTTP, độ trễ `ms`, lý do lỗi) được lưu lịch sử trong Aurora. |
-| **Incident** | Bản ghi **sự cố** cần con người xử lý: được mở tự động khi Monitor lỗi liên tiếp đạt `failure_threshold`, hoặc mở thủ công (`Declare Incident`). |
-| **Notification** | Thông báo gửi tới từng thành viên qua 3 kênh (WebSocket, Email, Mobile Push) theo tùy chọn cá nhân. |
-| **Report & Public Status Page** | Báo cáo độ tin cậy (reliability report) định kỳ/theo yêu cầu (CSV/XLSX) lưu trên S3; và trang công khai `/status/:slug` hiển thị sức khỏe các Service/Incident công khai. |
-
-### Ứng dụng khách
-- **Web Dashboard (React + TypeScript + Vite):** Quản trị toàn diện Workspace, RBAC, Services, Monitors, Incidents, Reports, Notifications, Settings và Public Status Page.
-- **Android Companion App (`com.shm.responder`, Kotlin):** Ứng dụng native cho kỹ sư trực sự cố (on-call) để đăng nhập Cognito, chọn Workspace, xem Dashboard/Monitors/Incidents/Notifications, nhận Push Notification từ FCM/SNS và thao tác Acknowledge/Resolve/Comment trực tiếp trên điện thoại.
+### 1.3. Đối tượng sử dụng & Các nghiệp vụ chính
+- **Admin / Owner:** Tạo Workspace, mời thành viên, phân quyền RBAC, cấu hình `Service` và `Monitor`, đặt lịch bảo trì (`Maintenance Window`), thiết lập quy tắc leo thang (`Escalation Policy`), bật Public Status Page và quản lý báo cáo.
+- **Responder (Kỹ sư trực sự cố):** Theo dõi sức khỏe dịch vụ trên Web & App Android, nhận cảnh báo qua WebSocket / Email / Push Notification, bấm **Acknowledge** (nhận xử lý), thảo luận nội bộ (`@mention`), cập nhật tiến độ công khai, và **Resolve** (đóng sự cố).
+- **Viewer / Người dùng cuối:** Viewer xem dữ liệu nội bộ ở chế độ chỉ đọc; người dùng cuối xem Public Status Page (`/status/:slug`) mà không cần đăng nhập.
 
 ---
 
-## 3. Kiến trúc hệ thống
+## Phần 2 — Các Khái niệm Nghiệp vụ Cốt lõi & Mối liên kết
 
-### Sơ đồ kiến trúc tổng quan
+Để hiểu cách hệ thống chạy, hãy hình dung qua một ví dụ xuyên suốt: công ty vận hành dịch vụ **`Payment API`** trong workspace **`Demo Production`**.
 
-```mermaid
-flowchart TB
-    WebUser["Web User (Browser)"]
-    AndroidUser["Android App (com.shm.responder)"]
-    TargetURL["External HTTP/HTTPS Services"]
-
-    subgraph Edge["Edge & Authentication"]
-        CF["Amazon CloudFront (SPA + /api/*)"]
-        S3Web["Amazon S3 (FrontendBucket)"]
-        Cognito["Amazon Cognito (User Pool + JWT)"]
-    end
-
-    subgraph API["API Gateway"]
-        HttpApi["HTTP API v2 (JWT Authorizer + Public Route)"]
-        WsApi["WebSocket API (wsAuthorizer)"]
-    end
-
-    subgraph Compute["AWS Lambda (25 Functions, Node.js 24, CommonLayer)"]
-        ApiLambdas["REST API Handlers"]
-        WsLambdas["WebSocket Handlers"]
-        Dispatcher["healthCheckDispatcher (1m)"]
-        Worker["healthCheckWorker"]
-        Maint["maintenance (5m)"]
-        OutboxPub["outboxPublisher (1m)"]
-        NotifPersister["notificationPersister"]
-        Senders["Channel Senders (wsBroadcaster, emailSender, pushSender, bounceHandler)"]
-        ReportGen["reportGenerator"]
-    end
-
-    subgraph Async["Messaging, Scheduling & External Push"]
-        EB["EventBridge Scheduler (1m / 5m)"]
-        HCQ["SQS: HealthCheckQueue (+ DLQ)"]
-        DomainSNS["SNS: DomainEventsTopic"]
-        IngestQ["SQS: NotifIngestQueue (+ DLQ)"]
-        DelivQ["SQS: Ws / Email / PushDeliveryQueues"]
-        RepQ["SQS: ReportQueue (+ DLQ)"]
-        SesBounce["SES Bounce Topic → SesBounceQueue"]
-        SNSApp["SNS Platform App (shm-android-dev)"]
-        SES["Amazon SES"]
-        FCM["Firebase Cloud Messaging (HTTP v1)"]
-    end
-
-    subgraph Data["Data, Secrets & Observability"]
-        Aurora[("Aurora PostgreSQL Serverless v2 (0-2 ACU, Private VPC)")]
-        S3Reports["Amazon S3 (ReportsBucket)"]
-        Secrets["AWS Secrets Manager"]
-        CW["CloudWatch (Logs, EMF Metrics, Dashboard, Alarms)"]
-    end
-
-    WebUser --> CF
-    CF --> S3Web
-    CF -->|/api/*| HttpApi
-    WebUser -->|Sign In / Sign Up| Cognito
-    WebUser <-->|WSS| WsApi
-    AndroidUser -->|Sign In| Cognito
-    AndroidUser -->|REST API| HttpApi
-
-    HttpApi --> ApiLambdas
-    WsApi --> WsLambdas
-    ApiLambdas --> Aurora
-    ApiLambdas --> S3Reports
-    ApiLambdas --> RepQ
-    ApiLambdas --> SES
-
-    EB --> Dispatcher
-    EB --> OutboxPub
-    EB --> Maint
-    Dispatcher --> HCQ --> Worker
-    Worker -->|HTTPS via NAT Gateway| TargetURL
-    Worker --> Aurora
-
-    OutboxPub --> DomainSNS --> IngestQ --> NotifPersister
-    NotifPersister --> Aurora
-    NotifPersister --> DelivQ --> Senders
-    Senders -->|ManageConnections| WsApi
-    Senders --> SES
-    SES --> SesBounce --> Senders
-    Senders --> SNSApp -->|FCM HTTP v1| FCM
-    FCM --> AndroidUser
-
-    EB --> ReportGen
-    RepQ --> ReportGen
-    ReportGen --> Aurora
-    ReportGen --> S3Reports
-    Compute --> Secrets
-    Compute --> CW
+```text
+Workspace ("Demo Production")
+ ├── Members (User A: owner, User B: responder, User C: viewer)
+ ├── Service ("Payment API", is_public = true)
+ │    ├── Monitor ("Checkout Health", GET https://api.payment.com/health, mỗi 60s)
+ │    │    └── Health Check Results (10:00 OK 120ms → 10:01 500 → 10:02 500 → 10:03 500)
+ │    └── Incident ("Checkout Health is down", Sev2, status = investigating)
+ │         ├── Timeline & Comments (CREATED → ACKNOWLEDGED → Comment @userB → RESOLVED)
+ │         └── Notifications (gửi tới User A, User B qua WebSocket / Email / Android Push)
+ └── Reports (báo cáo độ tin cậy CSV/XLSX tổng hợp Uptime %, Latency, MTTA, MTTR lên S3)
 ```
 
-### Kiến trúc triển khai theo 3 Stack + Aurora Express VPC
-Theo [DEPLOYMENT_AND_TEARDOWN_RUNBOOK.md](DEPLOYMENT_AND_TEARDOWN_RUNBOOK.md), hạ tầng trên `ap-southeast-2` được tách thành 3 CloudFormation/SAM stacks để phân tách vòng đời mạng, dữ liệu và ứng dụng:
-1. **Stack 1 (`shm-network-dev` — `template-network.yaml`):** VPC (`10.0.0.0/16`), 2 Private Subnets (AZ-a, AZ-b), 1 Public Subnet, Single-AZ NAT Gateway (có tham số `EnableNatGateway`), S3 Gateway Endpoint, và Security Groups (`LambdaSecurityGroup`, `AuroraSecurityGroup`).
-2. **Stack 2 (`shm-database-dev` — `template-database.yaml`) + Aurora Express (`shm-aurora-dev`):** Tạo `DBSubnetGroup` và secret giữ lại `shm/dev/fcm-service-account`; cụm **Aurora PostgreSQL Serverless v2 (`0–2 ACU`, `SecondsUntilAutoPause: 300`)** được khởi tạo bằng AWS RDS CLI ở chế độ Express Configuration rồi chuyển vào Private VPC (`--enable-vpc-networking --no-enable-internet-access-gateway`).
-3. **Stack 3 (`service-health-monitor-dev` — `template.yaml`):** Triển khai Cognito, HTTP API, WebSocket API, 25 Lambda functions + `CommonLayer`, SQS/DLQs, SNS, SES, EventBridge Schedules, S3 buckets, CloudFront, CloudWatch Dashboard (`SHM-Operations-dev`) và AWS Budget.
+- **Workspace & User / Member / Role:** Một `User` (định danh bằng Cognito `sub`) có thể tham gia nhiều `Workspace`. Bảng `workspace_members` gắn `(workspace_id, user_id)` với một `role` (`owner > admin > responder > viewer`). Nhờ vậy, `User` ở Workspace này không bao giờ xem được dữ liệu của Workspace khác.
+- **Service vs Monitor:** `Service` là đối tượng nghiệp vụ tổng quát (ví dụ `Payment API`). Một Service có thể có một hoặc nhiều `Monitor` — mỗi Monitor đại diện cho một endpoint cụ thể cần đo đạc định kỳ.
+- **Health Check Result vs Incident:** Một lần đo thất bại đơn lẻ tạo ra một bản ghi `health_check_results` (`failure` hoặc `timeout`). Chỉ khi số lần lỗi liên tiếp đạt `failure_threshold` (ví dụ 3 lần liên tiếp), hệ thống mới mở một `Incident` duy nhất cho Monitor đó.
+- **Notification & Report:** Mọi thay đổi quan trọng của Incident phát sinh `Notification` gửi tới đúng thành viên trong Workspace; còn `Report` tổng hợp dữ liệu lịch sử thành file CSV/XLSX tải về từ S3.
 
 ---
 
-## 4. Các luồng xử lý End-to-End chi tiết
+## Phần 3 — Các AWS Services & Trách nhiệm trong SHM
 
-### 4.1. Xác thực và Quản lý Workspace
-1. Người dùng đăng ký/đăng nhập trên Web (`amazon-cognito-identity-js`) hoặc Android (`CognitoAuthClient` gọi `USER_PASSWORD_AUTH`) để nhận **Cognito `IdToken`** (chứa `sub`, `email`, `name`).
-2. Mọi request tới HTTP API đi qua **Cognito JWT Authorizer** tại API Gateway, sau đó Lambda gọi `extractAuthUser` và `ensureUser` (upsert bảng `users` trong Aurora).
-3. Khi tạo Workspace (`POST /api/workspaces`), `workspaceApi` tạo đồng thời bản ghi `workspaces` và `workspace_members` với role `owner` trong cùng một ACID transaction.
-4. Mọi API cấp Workspace đều kiểm tra vai trò từ PostgreSQL (`owner > admin > responder > viewer`) và cô lập dữ liệu bằng khóa ngoại tổ hợp `(workspace_id, service_id)` / `(workspace_id, monitor_id)`.
-5. Khi mời thành viên (`POST .../invite`), `invitationHandler` lưu `sha256(token)` vào bảng `invitations` và gửi link qua **Amazon SES**; nếu gửi email thất bại (ví dụ địa chỉ chưa verify trong SES Sandbox), bản ghi lời mời được hủy/rollback sạch sẽ.
+Thay vì liệt kê rời rạc, bảng dưới đây gắn từng AWS service vào **vấn đề thực tế nó giải quyết** trong SHM:
 
-### 4.2. Quản lý Service và Monitor
-1. `admin` hoặc `owner` tạo Service (`POST .../services`), sau đó tạo Monitor (`POST .../monitors`) với các tham số:
-   - **Interval (`60, 180, 300, 600, 900` giây):** Các mốc chu kỳ hợp lệ được validator và DB hỗ trợ để hệ thống lên lịch kiểm tra (ví dụ `60` giây = mỗi phút).
-   - **Timeout (`1,000`–`15,000` ms):** Thời gian tối đa chờ phản hồi từ endpoint đích trước khi tính là `timeout`.
-   - **HTTP Method (`GET`, `HEAD`, `POST`):** Phương thức gửi tới URL đích.
-   - **Failure / Recovery Threshold (`1`–`10`):** Số lần lỗi liên tiếp để mở Incident, và số lần thành công liên tiếp để tự động đóng Incident.
-2. Trước khi lưu vào Aurora, `validateMonitorUrl` kiểm tra **SSRF**: chỉ cho phép `http/https` và cổng `80, 443, 8080, 8443`; phân giải DNS và chặn toàn bộ IP private/loopback/link-local/IMDS (`169.254.169.254`)/CGNAT/ULA/IPv4-mapped IPv6 (`::ffff:127.0.0.1`).
+| AWS Service | Giải quyết vấn đề gì trong SHM? | Thành phần tương tác trực tiếp |
+|---|---|---|
+| **Amazon CloudFront + S3 (`FrontendBucket`)** | Phục vụ giao diện React SPA nhanh trên toàn cầu và gộp chung domain `/api/*` về API Gateway để tránh lỗi CORS phức tạp; giữ S3 bucket ở chế độ private (OAC). | Trình duyệt Web → CloudFront → S3 / HTTP API |
+| **Amazon Cognito** | Quản lý đăng ký, xác nhận email, đăng nhập và cấp JWT (`IdToken` chứa `sub`, `email`, `name`). | Web & Android → Cognito → HTTP API Authorizer |
+| **API Gateway HTTP API v2** | Cổng tiếp nhận các request REST ngắn (tạo Workspace, Monitor, Ack Incident, tải Report), tự động kiểm tra JWT trước khi gọi Lambda. | CloudFront / Android → HTTP API → API Lambdas |
+| **API Gateway WebSocket API** | Giữ kết nối hai chiều (`WSS`) với trình duyệt đang mở để server chủ động đẩy thông báo mới mà không cần client hỏi liên tục (polling). | Web Browser ↔ WebSocket API (`wsAuthorizer`, `wsConnect`, `wsDisconnect`, `wsBroadcaster`) |
+| **AWS Lambda (25 functions + `CommonLayer`)** | Chạy logic API và worker xử lý nền theo sự kiện, tự co giãn và chỉ tính tiền khi chạy; dùng chung thư viện `pg`, logger, SSRF validator qua `CommonLayer`. | API Gateway, SQS, EventBridge → Lambda |
+| **Aurora PostgreSQL Serverless v2 (`0–2 ACU`)** | Lưu dữ liệu quan hệ với ACID transaction (Workspace, RBAC, Monitors, Health Check Results, Incidents, Outbox, Notifications); tự ngủ (`0 ACU`) khi nhàn rỗi. | VPC Lambdas → Secrets Manager → Aurora |
+| **Amazon EventBridge Scheduler** | Tạo **nhịp thời gian định kỳ** để đánh thức hệ thống: `rate(1 minute)` cho Dispatcher & Outbox Publisher, `rate(5 minutes)` cho Maintenance/Escalation & Report Schedule Sweep. | EventBridge → `healthCheckDispatcher`, `outboxPublisher`, `maintenance`, `reportGenerator` |
+| **Amazon SQS (+ Dead-Letter Queues)** | Xếp hàng công việc bất đồng bộ để tách tải, tự động retry khi worker lỗi tạm thời, và đẩy job chết sang DLQ để không làm tắc hệ thống chính. | Dispatcher/Persister/ReportAPI → SQS → Worker Lambdas |
+| **Amazon SNS** | Phát tán sự kiện theo mô hình Publish/Subscribe (`DomainEventsTopic`), nhận sự kiện email lỗi (`SesBounceTopic`), và làm cổng trung chuyển tới FCM (`Platform App shm-android-dev`). | `outboxPublisher` → SNS → `NotifIngestQueue` / `AuditQueue` / `SummaryQueue`; `pushSender` → SNS → FCM |
+| **Amazon SES** | Gửi email mời thành viên và email cảnh báo sự cố; báo bounce/complaint về SNS để chặn gửi lặp cho địa chỉ hỏng. | `invitationHandler`, `emailSender` → SES → `SesBounceTopic` |
+| **Firebase Cloud Messaging (FCM HTTP v1)** | Đưa thông báo đẩy (push notification) tới đúng thiết bị Android vật lý ngay cả khi app đã đóng. | AWS SNS (`shm-android-dev`) → FCM → Android App |
+| **Amazon S3 (`ReportsBucket`)** | Lưu file báo cáo CSV/XLSX dung lượng lớn (tự xóa sau 30 ngày) và cấp Presigned GET URL 5 phút để tải an toàn. | `reportGenerator` → S3 ← `reportApi` (Presigned URL) |
+| **AWS Secrets Manager** | Lưu mật khẩu Aurora và Firebase Service Account JSON (`shm/dev/fcm-service-account`) tách khỏi mã nguồn. | Lambdas → Secrets Manager |
+| **Amazon CloudWatch** | Thu thập JSON Logs, Custom EMF Metrics (`SHM/Platform`), Dashboard `SHM-Operations-dev`, Alarms và Logs Insights. | Toàn bộ Lambdas & API Gateway → CloudWatch |
+| **VPC (Private Subnets, Security Groups, NAT Gateway)** | Private Subnets + Security Groups cô lập Aurora khỏi Internet; NAT Gateway cấp đường ra Internet cho các Lambda nằm trong private subnet. | Lambdas ↔ Aurora (nội bộ); Worker/Senders → NAT GW → Internet |
 
-### 4.3. Pipeline Kiểm tra Sức khỏe Định kỳ (Scheduled Health Check)
+### Phân biệt các thành phần rất dễ nhầm
+- **EventBridge Scheduler vs SQS:** Scheduler là **đồng hồ báo thức** (`mỗi 1 phút gọi Dispatcher`); SQS là **băng chuyền chứa việc** (`chứa danh sách 50 monitor cần đo`).
+- **SQS Queue vs Dead-Letter Queue (DLQ):** SQS chứa việc đang chờ chạy hoặc retry; DLQ chỉ giữ những message đã thử lại thất bại nhiều lần để kỹ sư kiểm tra riêng.
+- **Dispatcher Lambda vs Worker Lambda:** Dispatcher **không tự gọi HTTP ra ngoài** — nó chỉ hỏi Aurora xem monitor nào đến hạn rồi chia vào SQS; Worker mới là người gọi HTTP ra API đích.
+- **SNS vs SES:** SNS là **bộ phát tán sự kiện** (Publish/Subscribe) và **cổng kết nối FCM**; SES là **dịch vụ gửi Email**.
+- **SNS Mobile Push Endpoint vs FCM:** SNS quản lý danh sách `EndpointArn` gắn với từng thiết bị của user và gọi sang Google **FCM**; chính **FCM** mới là dịch vụ đẩy tin nhắn xuống hệ điều hành Android.
+- **HTTP API vs WebSocket API:** HTTP API dùng cho request-response ngắn (CRUD); WebSocket API giữ kết nối mở để server đẩy tin nhắn realtime xuống Web.
+- **CloudFront vs S3:** S3 là **kho lưu trữ file** (`FrontendBucket` chứa HTML/JS/CSS tĩnh); CloudFront là **CDN & reverse proxy** đứng phía trước phân phối file từ S3 và chuyển tiếp `/api/*` vào API Gateway.
+- **Private Subnet / Security Group vs NAT Gateway:** Private Subnet và Security Group **bảo vệ/cô lập Aurora** không cho bên ngoài kết nối vào; còn **NAT Gateway** chỉ làm nhiệm vụ ngược lại là cho phép Lambda bên trong Private Subnet **đi ra Internet** (đo `httpbin.org`, gọi SES, SNS/FCM, WebSocket `@connections`).
+
+---
+
+## Phần 4 — Các Luồng Nghiệp vụ End-to-End
+
+### A. Luồng Xác thực & Workspace (Authentication & Workspace Flow)
+1. **Tình huống:** Kỹ sư A mở Web Dashboard hoặc App Android để đăng nhập và tạo Workspace `Demo Production`.
+2. **Bắt đầu:** Kỹ sư A nhập email/mật khẩu (hoặc đăng ký + nhập mã xác nhận email).
+3. **Các bước xử lý:**
+   - Web (`amazon-cognito-identity-js`) hoặc Android (`CognitoAuthClient` dùng `USER_PASSWORD_AUTH`) gọi thẳng tới **Amazon Cognito User Pool**.
+   - Cognito trả về bộ token, trong đó **`IdToken`** được dùng làm `Bearer JWT` gửi kèm mọi API request (vì `extractAuthUser` trong backend cần cả claim `sub` lẫn `email`). Trên Android, token được mã hóa bằng **AndroidKeyStore (AES-256-GCM)** và tự làm mới bằng `RefreshToken` (`REFRESH_TOKEN_AUTH`).
+   - Khi gọi `POST /api/workspaces`, request đi qua CloudFront → HTTP API (JWT Authorizer xác thực chữ ký Cognito) → `workspaceApi`.
+   - `workspaceApi` gọi `ensureUser` (upsert bảng `users`), rồi trong **cùng 1 ACID transaction** chèn bản ghi vào `workspaces` và `workspace_members` với `role = 'owner'`.
+   - Khi mời đồng nghiệp (`POST .../invite`), `invitationHandler` lưu `sha256(rawToken)` vào bảng `invitations` và gọi **SES** gửi email chứa link `/accept-invite?token=...`. Nếu SES từ chối gửi, lời mời bị hủy ngay.
+4. **Kết quả:** Kỹ sư A thấy Workspace mới với quyền `owner`; mọi API về sau đều kiểm tra `workspace_members.role` ở server để cô lập dữ liệu giữa các Workspace.
 
 ```mermaid
 sequenceDiagram
-    participant EB as EventBridge Scheduler (rate 1m)
-    participant Disp as healthCheckDispatcher
+    participant U as Web / Android App
+    participant Cog as Amazon Cognito
+    participant API as HTTP API (JWT Auth)
+    participant L as workspaceApi / invitationHandler
     participant DB as Aurora PostgreSQL
-    participant SQS as HealthCheckQueue (+ DLQ)
-    participant Work as healthCheckWorker
-    participant Ext as External API (via NAT GW)
+    participant SES as Amazon SES
 
-    EB->>Disp: Trigger mỗi 1 phút
-    Disp->>DB: SELECT monitors WHERE next_check_at <= NOW() FOR UPDATE SKIP LOCKED
-    Disp->>DB: Set in_flight=TRUE, dispatch_lease_token, next_check_at
-    Disp->>SQS: sendMessageBatch (tối đa 10 monitors/batch)
-    SQS->>Work: Invoke worker
-    Work->>DB: Kiểm tra dispatch_lease_token & maintenance_windows
-    Work->>Ext: validateMonitorUrl + probeHttpEndpoint (pin IP, <=15s, <=64KB)
-    Ext-->>Work: HTTP Status + Latency (ms)
-    Work->>DB: Ghi health_check_results, cập nhật trạng thái monitor & mở/đóng Incident + outbox
+    U->>Cog: Sign In (USER_PASSWORD_AUTH)
+    Cog-->>U: IdToken (sub, email) + RefreshToken
+    U->>API: POST /api/workspaces (Bearer IdToken)
+    API->>L: Forward claims
+    L->>DB: TX: ensureUser + INSERT workspaces + workspace_members(owner)
+    DB-->>U: 201 Created (Workspace)
+    U->>API: POST /api/workspaces/{id}/invite
+    API->>L: Check admin/owner role
+    L->>DB: INSERT invitations (sha256 token_hash)
+    L->>SES: SendEmail (link /accept-invite)
 ```
 
-- **Tách biệt trách nhiệm:** **EventBridge Scheduler** chỉ kích hoạt đúng nhịp 1 phút; **Dispatcher** chịu trách nhiệm chia việc không trùng lặp nhờ `FOR UPDATE SKIP LOCKED` và `dispatch_lease_token`; **SQS** làm bộ đệm điều tiết tải và thử lại (nếu Worker crash quá `maxReceiveCount`, message chuyển sang **HealthCheckDLQ**); **Worker** thực hiện probe SSRF-safe ra Internet qua NAT Gateway và ghi kết quả.
-- **Idempotency & Lease Fencing:** Worker đối chiếu `dispatch_lease_token` trước khi ghi nhận kết quả; nếu delivery bị trễ hoặc trùng lặp, Worker bỏ qua an toàn.
+> **Lưu ý dễ nhầm:** Quyền RBAC không nằm trong Cognito JWT, mà được tra cứu trực tiếp từ bảng `workspace_members` trong Aurora ở mỗi request, nên việc đổi role hoặc xóa thành viên khỏi Workspace có hiệu lực ngay lập tức.
 
-### 4.4. Phát hiện Sự cố & Vòng đời Incident
-1. **Tự động mở & Chống trùng:** Khi `consecutive_failures >= failure_threshold` (và không nằm trong Maintenance Window đang bật `suppress_alerts = TRUE`), `healthCheckWorker` chèn bản ghi vào `incidents` với `ON CONFLICT DO NOTHING` trên partial unique index `idx_incidents_open_monitor` — đảm bảo mỗi monitor tại một thời điểm chỉ có tối đa 1 sự cố đang mở.
-2. **Tự động hồi phục:** Khi monitor khỏe lại đủ `recovery_threshold` lần liên tiếp, Worker tự chuyển Incident sang `resolved` và phát sự kiện `INCIDENT_RESOLVED`.
-3. **Xử lý thủ công & Leo thang:** Người dùng (`responder` trở lên) có thể `Acknowledge`, `Assign`, đổi trạng thái (`investigating` → `identified` → `monitoring` → `resolved`, trạng thái `resolved` là kết thúc và trả `409` nếu cố sửa lại), `Comment` (hỗ trợ `@email` để phát event `INCIDENT_MENTIONED`), và `Post Public Update`. Scheduler 5 phút (`maintenance.ts`) kiểm tra các `escalation_policies` để leo thang sự cố chưa được Ack.
+---
 
-### 4.5. Phân phối Thông báo Đa kênh (Notification Delivery)
+### B. Luồng Tạo Service và Monitor
+1. **Tình huống:** Admin tạo Service `Payment API` và gắn Monitor đo `https://api.payment.com/health`.
+2. **Các bước xử lý:**
+   - Admin điền form trên Web → `POST /api/workspaces/{id}/services` → `monitorApi` kiểm tra role `admin/owner` và lưu vào bảng `services`.
+   - Admin tạo Monitor (`POST .../monitors`) với cấu hình: `httpMethod` (`GET`/`HEAD`/`POST`), `expectedStatusCodes` (`[200]`), `timeoutMs` (`1,000–15,000`), `intervalSeconds` (chỉ nhận một trong 5 mốc **`60, 180, 300, 600, 900`** giây), `failureThreshold` (`1–10`), `recoveryThreshold` (`1–10`).
+   - Trước khi lưu Aurora, `validateMonitorUrl` kiểm tra **SSRF**: chặn non-`http/https`, chặn credentials trong URL, chỉ cho phép port `80, 443, 8080, 8443`, phân giải DNS và chặn mọi IP private/loopback/link-local/IMDS (`169.254.169.254`)/CGNAT/ULA/IPv4-mapped IPv6.
+   - Monitor hợp lệ được lưu vào bảng `monitors` với `monitor_status = 'active'` và `next_check_at = NOW()` để sẵn sàng được quét ở chu kỳ 1 phút kế tiếp.
+
+---
+
+### C. Luồng Kiểm tra Sức khỏe Định kỳ (Scheduled Health Check Pipeline)
+
+1. **Tình huống:** Hệ thống tự động kiểm tra hàng loạt Monitor đang hoạt động đúng chu kỳ mà không bỏ sót hoặc đo trùng.
+2. **Các bước xử lý:**
+   - **Bước 1 (Scheduler):** Mỗi **1 phút**, EventBridge Scheduler kích hoạt `healthCheckDispatcher`.
+   - **Bước 2 (Dispatcher + Aurora):** `healthCheckDispatcher` mở transaction tìm tối đa 50 monitor thỏa `monitor_status = 'active' AND next_check_at <= NOW()` (và `in_flight = FALSE` hoặc lease quá 5 phút) bằng **`FOR UPDATE SKIP LOCKED`**. Nó cập nhật ngay `in_flight = TRUE`, gắn một `dispatch_lease_token` duy nhất và đẩy `next_check_at = NOW() + interval_seconds`.
+   - **Bước 3 (SQS):** Dispatcher đóng gói từng batch tối đa 10 monitor gửi vào **`HealthCheckQueue`**, mỗi message chứa `{ monitorId, workspaceId, leaseToken, correlationId }`. Nếu có entry gửi SQS thất bại, Dispatcher hoàn trả `in_flight = FALSE` ngay trong DB để lượt sau quét lại.
+   - **Bước 4 (Worker + External API):** `healthCheckWorker` nhận message từ SQS, kiểm tra `dispatch_lease_token` có khớp DB không (chống xử lý message cũ/trùng), kiểm tra xem Monitor có đang nằm trong `maintenance_windows` (`suppress_alerts = TRUE`) không, rồi gọi `probeHttpEndpoint`:
+     - `probeHttpEndpoint` chạy lại `validateMonitorUrl`, pin IP đã kiểm tra vào `lookup` (hỗ trợ cả `opts.all = true` của Node.js 24 để chống DNS rebinding), gọi HTTP/HTTPS qua **NAT Gateway**, giới hạn timeout `<= 15s` và đọc tối đa `64 KB`.
+   - **Bước 5 (Kết quả & Threshold):** Worker ghi bản ghi vào `health_check_results` (status `success` / `failure` / `timeout`, `http_status`, `response_ms`, `failure_reason`).
+     - Nếu `200 OK`: `consecutive_failures` về `0`, tăng `consecutive_successes`.
+     - Nếu `HTTP 500`, `timeout` hoặc lỗi mạng: tăng `consecutive_failures`. Khi `consecutive_failures >= failure_threshold` (và không bị Maintenance Window tắt cảnh báo), Worker tự mở Incident!
 
 ```mermaid
 flowchart LR
-    Outbox[("Aurora: outbox")] -->|rate 1m| Pub["outboxPublisher"]
-    Pub --> SNS["SNS DomainEventsTopic"]
-    SNS --> IngestQ["NotifIngestQueue"]
-    IngestQ --> Persister["notificationPersister"]
-    Persister -->|1 TX| DBNotif[("notifications + notification_deliveries")]
-    Persister --> WsQ["WsDeliveryQueue"]
-    Persister --> EmailQ["EmailDeliveryQueue"]
-    Persister --> PushQ["PushDeliveryQueue"]
-    WsQ --> WsB["wsBroadcaster"] --> WsApi["WebSocket @connections"]
-    EmailQ --> EmailS["emailSender"] --> SES["Amazon SES"]
-    PushQ --> PushS["pushSender"] --> SnsApp["SNS Platform App"] --> FCM["FCM HTTP v1"]
+    EB["EventBridge Scheduler (1m)"] --> Disp["healthCheckDispatcher"]
+    Disp -->|"FOR UPDATE SKIP LOCKED + leaseToken"| DB[("Aurora: monitors")]
+    Disp -->|"SendMessageBatch (10/batch)"| SQS["SQS: HealthCheckQueue"]
+    SQS -->|"Retry x3 lỗi"| DLQ["SQS: HealthCheckDLQ"]
+    SQS --> Work["healthCheckWorker"]
+    Work -->|"HTTPS (SSRF-pinned IP) via NAT GW"| Ext["External API (e.g. Payment API)"]
+    Work -->|"INSERT health_check_results & Incident"| DB
 ```
 
-- **Tách biệt bản ghi DB và Kênh gửi:** `notificationPersister` tạo bản ghi `notifications` (để Web/Android đọc lại bất cứ lúc nào qua `GET /api/notifications`) và tối đa 3 bản ghi `notification_deliveries` (`ws`, `email`, `push`) tùy theo `notification_preferences` của từng user.
-- **Lưu ý độ trễ Outbox và độ trễ giao nhận thực tế:** `outboxPublisher` chạy theo lịch `rate(1 minute)` của EventBridge Scheduler (và quét phục hồi các `notification_deliveries` còn `pending` quá 1 phút). Tuy nhiên, lịch `1 phút` chỉ là chu kỳ quét của publisher, không đảm bảo mọi thông báo luôn tới đích trong đúng 60 giây: độ trễ end-to-end thực tế còn phụ thuộc vào thời gian xử lý hàng đợi SQS, cold start Lambda, và cơ chế retry khi kênh đích tạm lỗi.
-- **Xử lý lỗi từng kênh:** `wsBroadcaster` tự xóa kết nối chết khi API Gateway trả `410 Gone`; `emailSender` bỏ qua các user có `email_bounced = TRUE` (do `bounceHandler` cập nhật từ `SesBounceQueue`); `pushSender` gửi payload chuẩn `fcmV1Message` qua SNS và vô hiệu hóa token (`is_active = FALSE`) khi thiết bị báo `UNREGISTERED`.
-
-### 4.6. Phản hồi Sự cố trên Trình duyệt & Android
-- Trên **Web**, `App.tsx` xin `ws_ticket` dùng 1 lần (30s TTL) qua `POST /api/ws/ticket` để kết nối `WebSocketApi`; khi nhận frame mới, badge chuông và danh sách thông báo cập nhật không cần F5.
-- Trên **Android (`SHM Responder`)**, token được lưu mã hóa bằng **AndroidKeyStore (AES-256-GCM)** và tự động làm mới qua Cognito `REFRESH_TOKEN_AUTH`. Sau khi đăng nhập và chọn Workspace, app tự đăng ký FCM token qua `POST /api/devices/register`. Khi thiết bị nhận được Push Notification từ FCM/SNS và người dùng chạm vào thông báo, app sẽ deep-link vào `IncidentDetailActivity` để Ack, Comment hoặc Resolve.
-
-### 4.7. Báo cáo & Public Status Page
-- Yêu cầu báo cáo (`POST .../reports`) hoặc lịch chạy định kỳ (`maintenance.ts`) đưa job vào `ReportQueue` (`VisibilityTimeout: 720s`). `reportGenerator` giữ DB lease 5 phút, tính toán metrics (`uptimePct`, `avgResponseMs`, `p95ResponseMs`, `downtimeMinutes` gộp các khoảng trùng nhau, `MTTA`, `MTTR`), xuất CSV/XLSX vào `/tmp`, upload lên `ReportsBucket` (vòng đời 30 ngày) và phát `REPORT_GENERATED`. Người dùng tải về qua Presigned URL 5 phút.
-- **Public Status Page** (`GET /api/public/status/{slug}`) được CloudFront chuyển tiếp tới HTTP API với giới hạn `10 req/s` và `Cache-Control: public, max-age=15`, chỉ trả về các service, incident và maintenance window có `is_public = TRUE`.
-
-### 4.8. Quan sát Hệ thống (Observability)
-- Các Lambda handler xuất log JSON có cấu trúc qua `logger.ts`, chứa các trường ngữ cảnh phù hợp với từng handler và sự kiện (như `correlationId`, `workspaceId`, `userId`, `monitorId`, `incidentId` khi có trong ngữ cảnh xử lý), đồng thời tự động che (`[REDACTED]`) các trường nhạy cảm như `Authorization`, `ticket`, `token`, `password`.
-- `healthCheckWorker` và `reportGenerator` xuất **CloudWatch Embedded Metric Format (EMF)** dưới namespace `SHM/Platform` (`HealthCheckLatencyMs`, `HealthCheckFailures`, `ReportsGenerated`).
-- CloudWatch Dashboard `SHM-Operations-dev` theo dõi 4 nhóm: Lambda Errors/Throttles, SQS Queue Age & DLQ Depth, Aurora Connections & ACU, và SHM Custom EMF Metrics; cùng các mẫu truy vấn tại [CLOUDWATCH_INSIGHTS_QUERIES.md](CLOUDWATCH_INSIGHTS_QUERIES.md).
+> **Tại sao phải qua SQS thay vì để Dispatcher tự gọi HTTP trực tiếp?** Nếu Workspace có 500 Monitor mà mỗi cái timeout 15 giây, chạy tuần tự sẽ vượt quá timeout của 1 Lambda và nghẽn lịch 1 phút. Chia qua **SQS** giúp hàng loạt `healthCheckWorker` chạy song song độc lập, lỗi ở một monitor không làm sập cả đợt quét, và message lỗi không xử lý được sẽ vào **HealthCheckDLQ**.
 
 ---
 
-## 5. Trách nhiệm các AWS Services trong SHM
-
-| AWS Service | Vai trò trong SHM | Luồng sử dụng | Lý do lựa chọn |
-|---|---|---|---|
-| **Amazon CloudFront + S3** | Phục vụ React SPA, định tuyến `/api/*` và lưu file báo cáo (`ReportsBucket`) | Web UI, Status Page, Reports | Giảm độ trễ, đồng nhất origin cho `/api/*`, OAC bảo mật S3 private |
-| **Amazon Cognito** | Quản lý danh tính, đăng ký/xác nhận email và cấp JWT (`IdToken`) | Auth Web & Android | Xác thực chuẩn hóa tại API Gateway Authorizer |
-| **API Gateway HTTP API v2** | Cổng REST API chính (JWT Authorizer) và route public status page | Toàn bộ thao tác API | Chi phí thấp, tích hợp native Cognito JWT & Lambda |
-| **API Gateway WebSocket API** | Duy trì kết nối `WSS` và đẩy thông báo realtime qua `@connections` | Thông báo Web | Tách biệt giao tiếp hai chiều với REST API |
-| **AWS Lambda (25 functions)** | Thực thi API, Dispatcher, Worker, Outbox Publisher, Channel Senders, Report Generator | Toàn hệ thống | Co giãn tự động, pay-per-use, chia sẻ code qua `CommonLayer` |
-| **Aurora PostgreSQL Serverless v2** | Lưu trữ quan hệ, ACID transaction, `SKIP LOCKED`, `outbox`, lịch sử check | Toàn hệ thống | Tương thích PostgreSQL, auto-pause `0 ACU` tiết kiệm chi phí |
-| **Amazon EventBridge Scheduler** | Kích hoạt định kỳ mỗi 1 phút (`dispatcher`, `outboxPublisher`), 5 phút (`maintenance`, `reportScheduleSweep`) | Health Check, Outbox, Escalation, Reports | Thay thế cron server cố định bằng lịch Serverless |
-| **Amazon SQS + DLQ** | Hàng đợi tách tải cho Health Check, Notification Ingest/Delivery, Reports, Audit/Summary | Async Workers | Chống mất job, kiểm soát retry và cô lập lỗi vào DLQ |
-| **Amazon SNS** | Phát tán `DomainEventsTopic`, nhận bounce từ SES, và làm gateway tới FCM (`shm-android-dev`) | Fan-out & Mobile Push | Fan-out 1-nhiều và tích hợp FCM HTTP v1 không cần giữ SDK Firebase trên mọi worker |
-| **Amazon SES** | Gửi email mời thành viên và email cảnh báo sự cố | Invitations & Email alerts | Dịch vụ gửi mail AWS tích hợp Configuration Set theo dõi bounce |
-| **AWS Secrets Manager** | Lưu thông tin đăng nhập Aurora và Firebase Service Account (`shm/dev/fcm-service-account`) | DB & FCM | Không hardcode mật khẩu/private key trong mã nguồn hay biến môi trường |
-| **Amazon CloudWatch** | Lưu JSON Logs, EMF Metrics, Dashboard `SHM-Operations-dev`, Alarms | Observability | Truy vết sự cố theo `correlationId` và giám sát sức khỏe hạ tầng |
-| **VPC (Private Subnets, Security Groups & NAT Gateway)** | Private Subnets và Security Groups kiểm soát cô lập mạng cho Aurora/Lambda; NAT Gateway cấp đường ra Internet cho Lambda trong subnet riêng | Network & Security | Bảo vệ database khỏi truy cập công khai, đồng thời cho phép Worker/Sender gọi ra endpoint ngoài, SES, SNS/FCM |
-
-### Phân biệt nhanh các cặp dịch vụ dễ nhầm
-- **HTTP API vs WebSocket API:** HTTP API xử lý request-response ngắn (CRUD); WebSocket API giữ kết nối `WSS` để server chủ động đẩy thông báo về trình duyệt.
-- **EventBridge Scheduler vs SQS:** Scheduler tạo **nhịp thời gian** (`rate(1m)`); SQS là **hàng đợi công việc** đệm dữ liệu giữa producer và worker.
-- **SQS vs DLQ:** SQS chứa message đang chờ xử lý/retry; DLQ chỉ nhận message thất bại vượt quá số lần retry để tránh nghẽn luồng chính.
-- **SNS vs SES:** SNS là bus phát tán sự kiện nội bộ & cổng push mobile; SES là dịch vụ gửi email SMTP/API.
-- **WebSocket vs FCM:** WebSocket đẩy thông báo khi trình duyệt đang mở tab Web; FCM đẩy thông báo tới hệ điều hành Android ngay cả khi đóng app.
-- **S3 vs Aurora:** Aurora lưu dữ liệu có cấu trúc và trạng thái giao dịch; S3 lưu file tĩnh (SPA) và file nhị phân dung lượng lớn (CSV/XLSX reports).
+### D. Luồng Vòng đời Incident (Incident Lifecycle)
+1. **Tạo Incident:**
+   - **Tự động:** Khi Monitor đạt `failure_threshold`, `healthCheckWorker` chèn vào `incidents` với `ON CONFLICT DO NOTHING` trên partial unique index `idx_incidents_open_monitor` — đảm bảo 1 Monitor đang lỗi chỉ mở **1 Incident duy nhất**, không spam hàng chục Incident mỗi phút.
+   - **Thủ công:** Kỹ sư (`responder` trở lên) bấm **Declare Incident** (`POST .../incidents`).
+2. **Các thao tác xử lý & Phân quyền:**
+   - `responder`, `admin`, `owner` có thể: **Acknowledge** (`POST .../acknowledge`, ghi `acknowledged_at` và dừng leo thang), **Assign** (`POST .../assign`), đổi trạng thái (`investigating` → `identified` → `monitoring` → `resolved`), thêm **Comment** (`@email` tạo event `INCIDENT_MENTIONED`), và đăng **Public Update**.
+   - Khi chuyển sang **`resolved`** (hoặc Monitor hồi phục đủ `recovery_threshold` lần để Worker tự đóng), sự cố kết thúc — mọi cố gắng sửa trạng thái tiếp theo đều bị từ chối với `409` để bảo toàn audit trail (Incident không hỗ trợ xóa vĩnh viễn).
+3. **Leo thang tự động (`maintenance.ts`):** Mỗi **5 phút**, `maintenance` quét các Incident chưa `resolved`, chưa `acknowledged_at`, chưa `escalated` đã quá `unacked_after_minutes` theo `escalation_policies` (bỏ qua nếu đang trong Maintenance Window `suppress_alerts = TRUE`), cập nhật `escalated = TRUE`, ghi `[ESCALATED]` vào `incident_events` và ghi `INCIDENT_ESCALATED` vào bảng `outbox`.
 
 ---
 
-## 6. Tổng quan triển khai mã nguồn
+### E. Luồng Thông báo Đa kênh (Notification Flow)
 
-- **Hạ tầng IaC (`template-network.yaml`, `template-database.yaml`, `template.yaml`):** Mỗi trong số 25 Lambda có một `AWS::IAM::Role` riêng theo nguyên tắc quyền tối thiểu (least-privilege), không dùng `Resource: "*"`.
-- **Database Migrations (`sql/shm/001`–`004`):** 4 file SQL idempotent tạo đầy đủ bảng nền tảng, monitoring, incidents/notifications/outbox, và reports/schedules.
-- **Backend (`backend/src/`):** 25 Lambda handlers trong `handlers/` kết hợp tầng dùng chung `layer/` (`auth.ts`, `pgHelper.ts`, `ssrfValidator.ts`, `logger.ts`, `responseBuilder.ts`, `reliabilityExporter.ts`) đóng gói vào `CommonLayer`.
-- **Frontend (`frontend/src/`):** React 18 + Vite với React Router v6, theme SaaS nền sáng, kết nối WebSocket toàn cục, tự động làm mới phiên Cognito khi gặp `401`, và cơ chế tự thử lại khi Aurora cold-resume (`503`/`504`).
-- **Android (`android/`):** Ứng dụng Kotlin native (`minSdk 26`, `targetSdk 35`) dùng `AndroidKeyStore` AES-GCM bảo vệ token, tự động refresh `IdToken`, đồng bộ FCM token với `POST /api/devices/register`, và deep-link mở chi tiết sự cố.
+Trong SHM, mọi sự kiện quan trọng (`INCIDENT_CREATED`, `INCIDENT_ESCALATED`, `INCIDENT_RESOLVED`, `INCIDENT_ASSIGNED`, `INCIDENT_MENTIONED`, `MONITOR_STATUS_CHANGED`, `REPORT_GENERATED`) **không gửi trực tiếp từ API**, mà đi qua **Transactional Outbox**:
 
----
+```mermaid
+flowchart TB
+    ApiOrWorker["incidentApi / healthCheckWorker / maintenance / reportGenerator"] -->|"1 TX: Ghi sự kiện"| Outbox[("Aurora: outbox")]
+    EB["EventBridge (1m)"] --> Pub["outboxPublisher"]
+    Outbox --> Pub
+    Pub -->|"Publish + event_type attr"| Topic["SNS: DomainEventsTopic"]
+    Topic --> IngestQ["SQS: NotifIngestQueue (+ DLQ)"]
+    Topic --> AuditQ["SQS: AuditQueue → auditConsumer"]
+    Topic --> SumQ["SQS: SummaryQueue → summaryConsumer"]
+    IngestQ --> Persister["notificationPersister"]
+    Persister -->|"1 TX: notifications + notification_deliveries"| DB[("Aurora")]
+    Persister --> WsQ["SQS: WsDeliveryQueue"] --> WsB["wsBroadcaster"] --> WsApi["WebSocket API → Browser"]
+    Persister --> EmQ["SQS: EmailDeliveryQueue"] --> EmS["emailSender"] --> SES["Amazon SES → Gmail"]
+    Persister --> PuQ["SQS: PushDeliveryQueue"] --> PuS["pushSender"] --> SNSApp["SNS Platform App → FCM → Android"]
+```
 
-## 7. Kết quả triển khai và Kiểm thử
-
-| Hạng mục | Phạm vi & Bằng chứng | Trạng thái |
-|---|---|---|
-| **Local Backend Unit Tests (`npm --prefix backend test`)** | **20 / 20 tests PASS** (`phaseA.test.ts`–`phaseE.test.ts`): kiểm tra RBAC, SSRF validator (kể cả Node 24 `lookup({ all: true })`), lease fencing, state transitions, report CSV/XLSX, log redaction, và static checks cho SAM/SQL. *Lưu ý: dùng mock `PoolLike` thay cho PostgreSQL thật.* | **PASS** |
-| **Frontend Production Build (`npm --prefix frontend run build`)** | `tsc -b && vite build` (`115 modules transformed`) biên dịch thành công. | **PASS** |
-| **Android Build & Unit Tests (`gradlew.bat`)** | `:app:testDebugUnitTest` (`ShmPayloadParserTest`) và `:app:assembleDebug` tạo `app-debug.apk` thành công. | **PASS** |
-| **AWS Stack Deployment (`ap-southeast-2`)** | Stack `shm-network-dev`, `shm-database-dev` + `shm-aurora-dev` (Express VPC), và `service-health-monitor-dev` đã triển khai hoàn chỉnh; cấu hình `shm-android-dev` SNS Platform Application. | **Deployed** |
-| **Live AWS End-to-End Verification** | Đã kiểm chứng trực tiếp trên AWS (`d2fot19x1jnhff.cloudfront.net`): Cognito signup/login, Workspace & RBAC, mời thành viên qua SES (địa chỉ đã verify), Monitor `https://httpbin.org/status/200` (`Up`) & `500` (`Failure` + auto-incident), Acknowledge/Assign/Comment/`@mention`/Resolve, WebSocket realtime, Public Status Page, Report CSV/XLSX tải từ S3, và CloudWatch Dashboard/Logs (`SHM-Operations-dev`). | **Verified Live** |
-| **Real-Device Android Push Display** | Đã sửa payload `fcmV1Message` trong `pushSender.ts` và bổ sung quyền `sns:SetEndpointAttributes` / `sns:Publish` trên `app/GCM/*` trong `template.yaml`; **chưa xác nhận nhận hiển thị notification thực tế trên điện thoại vật lý sau lần deploy quyền IAM mới nhất**. | **Pending Final Device Check** |
-| **Amazon SES Outbound Email** | Chỉ gửi được tới các email đã verify trong AWS SES Console do tài khoản đang ở chế độ **SES Sandbox**. | **Sandbox Limited** |
-
----
-
-## 8. Quyết định kỹ thuật, Đánh đổi (Trade-offs) & Giới hạn
-
-- **Tách 3 Stack & Aurora Express VPC:** Giúp tái tạo hoặc tạm dừng tầng ứng dụng mà không xóa dữ liệu/secret, đồng thời tuân thủ giới hạn Free Plan khi tạo cụm Aurora Express rồi chuyển vào Private VPC.
-- **Aurora Serverless v2 (`0–2 ACU`, auto-pause `300s`):** Tiết kiệm chi phí compute khi nhàn rỗi (`$0`), nhưng đánh đổi độ trễ khởi động lại (~15–30s) sau khi ngủ đông; được xử lý bằng retry ở `apiFetch` (Web) và `ShmApiClient` (Android).
-- **Scheduler + Dispatcher + SQS + Worker:** Tránh timeout của Lambda đồng bộ khi số lượng monitor tăng, cô lập lỗi vào DLQ, nhưng độ phân giải lịch tối thiểu là 1 phút.
-- **Transactional Outbox (`rate 1m`):** Đảm bảo không mất thông báo khi SNS/SQS gặp sự cố tạm thời, đánh đổi bằng độ trễ quét tối đa 1 phút ở tầng Outbox Publisher (cộng thêm thời gian xử lý SQS/retry ở các kênh đích) thay vì phát tức thời ngay trong request API.
-- **Bảo vệ SSRF ở cả lúc tạo lẫn lúc chạy (`probeHttpEndpoint`):** Ngăn DNS rebinding bằng cách pin IP đã kiểm tra vào `lookup` của Node.js HTTP/HTTPS request.
-- **Chi phí vận hành cần lưu ý:** **Single-AZ NAT Gateway** (~`$46.72`/tháng nếu bật 24/7) là thành phần tốn chi phí cố định lớn nhất (cần chuyển `EnableNatGateway=false` hoặc teardown theo Runbook khi không thử nghiệm); bên cạnh Aurora active ACU và 2 Secrets Manager secrets (~`$0.40`/secret/tháng).
+- **Chi tiết từng kênh:**
+  - **Database & Outbox:** `outboxPublisher` (chạy `rate(1 minute)`) đọc `outbox` và phát lên `DomainEventsTopic` (SNS). `notificationPersister` tạo bản ghi `notifications` (để Web/Android xem lại và đánh dấu đã đọc) cùng các bản ghi `notification_deliveries` tương ứng theo `notification_preferences` (`ws_enabled`, `email_enabled`, `push_enabled`) của từng user.
+  - **WebSocket:** `wsBroadcaster` lấy danh sách `connection_id` của user từ `ws_connections` và gọi `PostToConnection` lên WebSocket API; nếu gặp `410 Gone` thì tự xóa connection chết.
+  - **SES (Email):** `emailSender` bỏ qua các địa chỉ có `email_bounced = TRUE` và gửi email qua **Amazon SES** kèm `ConfigurationSetName` (bounce/complaint sẽ đi qua `SesBounceTopic` → `SesBounceQueue` → `bounceHandler`).
+  - **SNS → FCM (Android Push):** `pushSender` đọc `endpoint_arn` từ `device_tokens` và publish payload chuẩn `fcmV1Message` lên **SNS Platform Application (`shm-android-dev`)**, SNS chuyển tới **FCM HTTP v1** để đẩy xuống điện thoại. Nếu SNS/FCM trả `EndpointDisabled` hoặc `UNREGISTERED`, `pushSender` đánh dấu `is_active = FALSE`.
+- **Phân biệt rõ:** `SQS` là hàng đợi xếp việc cho các Lambda đọc dần; `SNS` là bộ phát tán sự kiện (fan-out sang nhiều queue như Ingest/Audit/Summary) và là cầu nối tới FCM; `DLQ` giữ message chết sau khi vượt ngưỡng retry. Ngoài ra, `invitationHandler` gọi thẳng **SES** khi gửi email mời thành viên (không đi qua `outbox`).
 
 ---
 
-## 9. Kết luận và Bài học kỹ thuật
-
-Dự án **SHM** thể hiện đầy đủ quy trình thiết kế, triển khai và vận hành một hệ thống Cloud Serverless hoàn chỉnh từ đầu đến cuối:
-
-- **Năng lực kỹ thuật đã kiểm chứng:** Thiết kế hạ tầng đa stack tách biệt vòng đời mạng/dữ liệu/ứng dụng (VPC, Private Subnets, Security Groups, NAT Gateway), mô hình dữ liệu đa người dùng với khóa ngoại tổ hợp và RBAC phía server, phòng chống SSRF ở cả tầng kiểm tra URL lẫn tầng kết nối mạng (IP pinning), xử lý bất đồng bộ tin cậy (SQS/DLQ, `FOR UPDATE SKIP LOCKED`, lease fencing, Transactional Outbox), tích hợp realtime WebSocket và Mobile Push (SNS → FCM), xuất báo cáo streaming S3, và quan sát hệ thống qua CloudWatch Logs/EMF Metrics/Dashboard.
-- **Giới hạn kiểm thử còn lại:** Các kiểm thử đơn vị cục bộ (`20/20` PASS) sử dụng mock PostgreSQL thay cho database thật; email qua Amazon SES hiện bị giới hạn trong chế độ Sandbox (chỉ gửi tới các địa chỉ đã verify); một số thao tác quản trị xóa/hủy vừa bổ sung ở tầng UI/API (hủy lời mời, xóa báo cáo S3, đánh dấu đã đọc tất cả thông báo) đã qua kiểm tra build/test cục bộ và chờ lần deploy tiếp theo lên AWS để kiểm chứng trực tiếp. Tổng thể, kiến trúc và mã nguồn đã đáp ứng đầy đủ mục tiêu bài toán giám sát sức khỏe dịch vụ và quản lý sự cố.
+### F. Luồng Phản hồi Sự cố trên Web & Android (Incident Response Flow)
+1. Khi **Responder** mở Incident trên Web hoặc trên App Android (`IncidentDetailActivity`) và bấm **Acknowledge**, **Post Comment**, hoặc **Resolve**, ứng dụng gửi `POST .../acknowledge`, `POST .../comments`, hoặc `PATCH .../status` (kèm `IdToken`) qua **HTTP API**.
+2. Lambda `incidentApi` kiểm tra role (`>= responder`), cập nhật bảng `incidents`, chèn bản ghi lịch sử vào `incident_events` / `incident_comments`, và ghi sự kiện tương ứng vào `outbox` (trừ comment không `@mention`).
+3. Trên Web, `App.tsx` duy trì kết nối WebSocket (`POST /api/ws/ticket` → `WSS`) để khi `wsBroadcaster` đẩy thông báo mới xuống, badge chuông và dữ liệu Dashboard/Notifications tự cập nhật; chi tiết Incident cũng tự làm mới định kỳ khi đang mở.
 
 ---
 
-## 10. Ghi chú lịch sử — Thử nghiệm Xử lý File Serverless (Legacy)
+### G. Luồng Tạo và Tải Báo cáo Độ tin cậy (Report Generation Flow)
+1. **Theo yêu cầu (`POST .../reports`):** `reportApi` tạo bản ghi trong `report_runs` (`status = 'pending'`) và đẩy `{ reportId, workspaceId }` vào **`ReportQueue`** (kèm cơ chế phục hồi `enqueued_at` nếu enqueue nhanh bị lỗi).
+2. **Theo lịch (`ReportScheduleSweep` — `rate(5 minutes)`):** EventBridge gọi `reportGenerator` ở chế độ `mode: "schedule"` để quét các `scheduled_reports` đến hạn `next_run_at`, tạo `report_runs` mới và đẩy vào `ReportQueue`.
+3. **Xử lý & Lưu S3:** `reportGenerator` giữ DB lease 5 phút (trong `VisibilityTimeout: 720s` của SQS), truy vấn `health_check_results` và `incidents` để tính `uptimePct`, `avgResponseMs`, `p95ResponseMs`, `downtimeMinutes` (gộp các khoảng trùng nhau), `MTTA`, `MTTR`, ghi stream file `.csv` hoặc `.xlsx` (2 sheet: `Summary` và `Checks`) ra `/tmp`, upload lên **`ReportsBucket`**, cập nhật `status = 'completed'`, dọn `/tmp` trong `finally`, và ghi `REPORT_GENERATED` vào `outbox`.
+4. **Tải về / Xóa:** Khi bấm Download (`GET .../download`), `reportApi` tạo **S3 Presigned GET URL** có hạn 5 phút để trình duyệt tải trực tiếp từ S3; khi bấm Delete (`DELETE .../reports/{reportId}`), `reportApi` xóa bản ghi DB và xóa luôn object trên S3.
 
-Trước khi phát triển SHM, repository này từng lưu trữ dự án thực nghiệm **`lambda-file-processing-api`** (Phase 1–6) giải quyết bài toán xử lý file Excel (`.xlsx`) trên AWS Serverless — bao gồm khảo sát giới hạn payload ~4.50 MiB qua API Gateway và streaming tới ~190 MiB qua Lambda Function URL, xử lý bất đồng bộ S3 → PostgreSQL (`file_jobs`), SQS/DLQ reprocessing, SNS Fan-out, EventBridge maintenance, và đo đạc cache đa tầng (L1 Container Cache `0–1 ms` → L2 ElastiCache Redis `1–2 ms` → RDS PostgreSQL `779 ms`).
+---
 
-Dự án thử nghiệm đó độc lập với kiến trúc SHM hiện tại và toàn bộ nội dung gốc được lưu trữ nguyên vẹn tại [docs/LEGACY_FILE_PROCESSING_EXPERIMENTS.md](LEGACY_FILE_PROCESSING_EXPERIMENTS.md).
+### H. Luồng Quan sát & Hạ tầng (Monitoring & Infrastructure Flow)
+- **CloudWatch Logs & EMF:** Các Lambda ghi JSON log ra CloudWatch qua `logger.ts` (tự che các trường nhạy cảm như `Authorization`, `ticket`, `token`, `password`); `healthCheckWorker` và `reportGenerator` phát EMF metrics (`HealthCheckLatencyMs`, `HealthCheckFailures`, `ReportsGenerated`) vào namespace `SHM/Platform`.
+- **Secrets Manager & VPC:** Các Lambda cần kết nối database hoặc FCM nằm trong **Private Subnets** với `LambdaSecurityGroup`; Aurora nằm trong `AuroraSecurityGroup` chỉ mở cổng `5432` cho `LambdaSecurityGroup`. Mọi thông số nhạy cảm được đọc từ Secrets Manager, còn kết nối ra Internet đi qua **NAT Gateway**.
+
+---
+
+## Phần 5 — Tổng hợp Sơ đồ Kiến trúc Tổng thể
+
+```mermaid
+flowchart TB
+    Web["React + Vite Web (S3 + CloudFront)"] -->|"HTTPS /api/*"| HttpApi["API Gateway HTTP API v2"]
+    Web <-->|"WSS"| WsApi["API Gateway WebSocket API"]
+    Android["Android App (com.shm.responder)"] -->|"HTTPS /api/*"| HttpApi
+    Web & Android -->|Auth| Cognito["Amazon Cognito"]
+
+    HttpApi --> ApiL["API Lambdas (workspace, monitor, incident, report, notification, statusPage)"]
+    WsApi --> WsL["WS Lambdas (wsAuthorizer, wsConnect, wsDisconnect)"]
+
+    EB["EventBridge Scheduler"] -->|"1m"| Disp["healthCheckDispatcher"]
+    EB -->|"1m"| Pub["outboxPublisher"]
+    EB -->|"5m"| Maint["maintenance"]
+    EB -->|"5m"| RepGen["reportGenerator"]
+
+    Disp --> HCQ["HealthCheckQueue (+ DLQ)"] --> Worker["healthCheckWorker"]
+    Worker -->|"NAT GW"| Ext["External APIs"]
+
+    Pub --> SNS["SNS DomainEventsTopic"] --> IngestQ["NotifIngestQueue (+ DLQ)"] --> Persister["notificationPersister"]
+    Persister --> DelivQ["Ws / Email / Push Delivery Queues"]
+    DelivQ --> Senders["wsBroadcaster / emailSender / pushSender"]
+    Senders --> WsApi
+    Senders --> SES["Amazon SES"]
+    Senders --> SNSApp["SNS Platform App → FCM"] --> Android
+
+    ApiL & Worker & Maint & Persister & RepGen --> Aurora[("Aurora PostgreSQL Serverless v2")]
+    ApiL & RepGen --> S3Rep["S3 ReportsBucket"]
+```
+
+---
+
+## Phần 6 — Hướng dẫn Vận hành & Đọc Log trên CloudWatch
+
+Khi hệ thống gặp sự cố, kỹ sư vận hành thực hiện theo trình tự sau:
+1. **Tìm log của một Lambda cụ thể:** Mở **CloudWatch → Log groups** (ví dụ `/aws/lambda/shm-health-check-worker-dev`, `/aws/lambda/shm-push-sender-dev`, `/aws/lambda/shm-maintenance-dev`). Mỗi dòng log từ `logger.ts` có dạng JSON chứa các trường ngữ cảnh phù hợp với handler đó (như `level`, `message`, `workspaceId`, `monitorId`, `incidentId`, `deliveryId`, `errorName`, `errorMessage`).
+2. **Phân biệt Lambda bị crash vs External API trả `HTTP 500`:**
+   - Nếu API đích (ví dụ `httpbin.org/status/500`) trả `500`, `healthCheckWorker` **vẫn chạy thành công** (`END`/`REPORT` bình thường, không ném unhandled error), ghi `status = 'failure'` vào `health_check_results`, phát metric `HealthCheckFailures`, và `HealthCheckDLQ` vẫn bằng **`0`**.
+   - Ngược lại, nếu Worker bị lỗi hạ tầng (mất kết nối DB, lỗi quyền IAM như `AuthorizationErrorException`), log sẽ xuất `"level": "ERROR"`, SQS retry theo `maxReceiveCount`, và nếu tiếp tục lỗi sẽ rơi vào **DLQ**.
+3. **Truy vết bằng Logs Insights:** Sử dụng các câu query mẫu tại [CLOUDWATCH_INSIGHTS_QUERIES.md](CLOUDWATCH_INSIGHTS_QUERIES.md) để lọc theo `correlationId`, tìm `SSRF_BLOCKED`, hoặc kiểm tra lỗi của kênh WS/Email/Push.
+4. **Phạm vi truyền `correlationId` thực tế trong code:** HTTP API handlers nhận `X-Correlation-Id` từ header (hoặc tự sinh UUID), truyền `correlationId` vào `outbox.payload` khi tạo/leo thang sự cố, và `healthCheckDispatcher` sinh `correlationId` truyền vào từng message `HealthCheckQueue` cho `healthCheckWorker`. Các channel worker phía sau (`wsBroadcaster`, `emailSender`, `pushSender`) hiện log theo `deliveryId` và `userId` chứ chưa truyền nối tiếp `correlationId` từ HTTP request ban đầu.
+5. **Theo dõi Dashboard & Alarms:** Mở CloudWatch Dashboard **`SHM-Operations-dev`** để xem 4 nhóm chỉ số (Lambda Errors/Throttles, SQS Age & DLQ Depth, Aurora Connections & ACU, SHM EMF Metrics) và kiểm tra CloudWatch Alarms.
+
+---
+
+## Phần 7 — Trạng thái Triển khai & Kiểm thử Thực tế
+
+| Hạng mục / Luồng | Implemented | Deployed | Tested | Verified (Môi trường thật) | Chi tiết & Giới hạn |
+|---|---|---|---|---|---|
+| **Backend Unit Tests (`npm --prefix backend test`)** | Có | — | **20/20 PASS** | — | Chạy với mock `PoolLike` (không dùng PostgreSQL thật); bao phủ RBAC, SSRF, lease fencing, escalation, report export, SAM/SQL invariants. |
+| **Frontend Build (`npm --prefix frontend run build`)** | Có | Đã deploy S3/CF (bản trước) | **PASS** | Đã chạy live trên CloudFront | Các nút mới thêm (`Mark All Read`, `Cancel Invite`, `Delete Report/Policy`, nút `Resolve` nhanh, phân trang) đã build cục bộ và chờ lần sync S3/CF tiếp theo. |
+| **Hạ tầng 3 Stacks + Aurora Express (`ap-southeast-2`)** | Có | **Deployed** | Đã validate SAM | **Verified Live** | `shm-network-dev`, `shm-database-dev`, `shm-aurora-dev`, `service-health-monitor-dev` hoạt động thực tế. |
+| **Auth, Workspace & RBAC (`A`)** | Có | **Deployed** | PASS | **Verified Live** | Đã kiểm chứng Cognito signup/verify/login, tạo Workspace, cô lập tài khoản, và mời thành viên qua SES (địa chỉ đã verify). |
+| **Monitoring Engine & SSRF (`B`)** | Có | **Deployed** | PASS | **Verified Live** | Đã test thực tế `httpbin.org/status/200` (`Up`), `500` (`Failure`), chặn SSRF, Pause/Resume, và DLQ = `0`. |
+| **Incident Lifecycle & Escalation (`C`)** | Có | **Deployed** | PASS | **Verified (một phần)** | Acknowledge, Assign, Comment (`@mention`), Resolve đã verify live. Bản sửa SQL `JOIN LATERAL` cho `maintenance.ts` (escalation) và `Delete Policy` đã pass unit test và chờ deploy SAM để xác nhận live. |
+| **WebSocket, SES Email & Android Push (`E`)** | Có | **Deployed** | PASS | **Verified Live** | WebSocket (`WS: Live`) đẩy thông báo theo chu kỳ Outbox 1m; SES gửi được tới email đã verify (giới hạn **SES Sandbox**); **Android Push Notification đã xác nhận nổ thành công trên điện thoại Android thật** (chức năng deep-link khi chạm notification hoặc test lại sau khi cập nhật app vẫn cần người dùng thao tác trực tiếp trên thiết bị). |
+| **Public Status Page & Reports (`D`)** | Có | **Deployed** | PASS | **Verified Live** | `/status/:slug` hoạt động không cần login; xuất & tải file CSV/XLSX từ S3 Presigned URL thành công. |
+
+---
+
+## Ghi chú lịch sử — Thử nghiệm Xử lý File Serverless (Legacy)
+
+Trước khi xây dựng SHM, repository này từng thực hiện dự án thử nghiệm **`lambda-file-processing-api`** (Phase 1–6) cho bài toán xử lý file Excel (`.xlsx`) trên AWS Serverless (S3 Presigned URL, `file_jobs`, SQS/DLQ, SNS Fan-out, Lambda Layer, và L1/L2 ElastiCache Redis). Dự án đó hoàn toàn tách biệt với SHM và toàn bộ báo cáo gốc được lưu giữ tại `docs/LEGACY_FILE_PROCESSING_EXPERIMENTS.md`.
