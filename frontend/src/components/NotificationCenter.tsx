@@ -10,7 +10,9 @@ interface NotificationItem {
   created_at: string;
 }
 
-const WS_BASE_URL = (import.meta.env.VITE_WS_URL || '').replace(/\/$/, '');
+const WS_BASE_URL = (
+  import.meta.env.VITE_WS_URL || 'wss://xxwle5tem9.execute-api.ap-southeast-2.amazonaws.com/dev'
+).replace(/\/$/, '');
 
 export function NotificationCenter({
   workspaceId,

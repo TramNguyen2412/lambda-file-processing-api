@@ -219,6 +219,41 @@ export default function App() {
     }
   }, [activeWsId, overviewDays]);
 
+  useEffect(() => {
+    if (!jwt) return;
+    const wsBase = (
+      import.meta.env.VITE_WS_URL || 'wss://xxwle5tem9.execute-api.ap-southeast-2.amazonaws.com/dev'
+    ).replace(/\/$/, '');
+    let ws: WebSocket | null = null;
+    let closed = false;
+
+    apiFetch<{ ticketId: string }>('/api/ws/ticket', { method: 'POST', token: jwt })
+      .then(({ ticketId }) => {
+        if (closed) return;
+        ws = new WebSocket(`${wsBase}?ticket=${encodeURIComponent(ticketId)}`);
+        ws.onmessage = (ev) => {
+          try {
+            const item = JSON.parse(ev.data) as NotificationSummary;
+            if (!item?.notification_id) return;
+            setNotifications((prev) =>
+              prev.some((n) => n.notification_id === item.notification_id) ? prev : [item, ...prev],
+            );
+            if (activeWsId) {
+              loadDashboardTelemetry(activeWsId, overviewDays).catch(() => {});
+            }
+          } catch {
+            // ignore malformed ws frame
+          }
+        };
+      })
+      .catch(() => {});
+
+    return () => {
+      closed = true;
+      ws?.close();
+    };
+  }, [jwt, activeWsId]);
+
   async function handleAuthSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
