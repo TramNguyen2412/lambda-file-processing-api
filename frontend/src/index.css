@@ -1107,6 +1107,7 @@ th {
 
 .link-btn:hover:not(:disabled) {
   background: transparent;
+  color: #1d4ed8;
   text-decoration: underline;
 }
 
