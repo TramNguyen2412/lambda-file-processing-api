@@ -17,14 +17,20 @@ export function createMaintenanceHandler(getPoolFn: () => Promise<PoolLike> = ge
 
     const escalated = await withTransaction(pool, async (client) => {
       const dueRes = await client.query<EscalationCandidate>(
-        `SELECT DISTINCT ON (i.incident_id)
-                i.incident_id, i.workspace_id, i.title, ep.escalate_to_role
+        `SELECT i.incident_id, i.workspace_id, i.title, ep.escalate_to_role
          FROM incidents i
-         JOIN escalation_policies ep ON ep.workspace_id = i.workspace_id AND ep.enabled = TRUE
+         JOIN LATERAL (
+           SELECT escalate_to_role
+           FROM escalation_policies ep
+           WHERE ep.workspace_id = i.workspace_id
+             AND ep.enabled = TRUE
+             AND i.created_at <= NOW() - (ep.unacked_after_minutes || ' minutes')::interval
+           ORDER BY ep.unacked_after_minutes ASC
+           LIMIT 1
+         ) ep ON TRUE
          WHERE i.status != 'resolved'
            AND i.acknowledged_at IS NULL
            AND i.escalated = FALSE
-           AND i.created_at <= NOW() - (ep.unacked_after_minutes || ' minutes')::interval
            AND NOT EXISTS (
              SELECT 1 FROM maintenance_windows mw
              WHERE mw.workspace_id = i.workspace_id
@@ -32,7 +38,6 @@ export function createMaintenanceHandler(getPoolFn: () => Promise<PoolLike> = ge
                AND mw.suppress_alerts = TRUE
                AND NOW() BETWEEN mw.starts_at AND mw.ends_at
            )
-         ORDER BY i.incident_id, ep.unacked_after_minutes ASC
          FOR UPDATE OF i SKIP LOCKED`,
       );
 

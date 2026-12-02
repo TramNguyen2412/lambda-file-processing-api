@@ -125,7 +125,7 @@ test('maintenance escalation sweep updates unacked incidents and cleans old ws_t
   const runSql = async <T extends QueryResultRow = QueryResultRow>(text: string): Promise<QueryResult<T>> => {
     const sql = text.replace(/\s+/g, ' ').trim();
     if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return ok();
-    if (sql.includes('FROM incidents i JOIN escalation_policies')) {
+    if (sql.includes('FROM incidents i JOIN LATERAL')) {
       return ok([{ incident_id: 'inc-1', workspace_id: 'ws-1', title: 'DB down', escalate_to_role: 'admin' } as unknown as T]);
     }
     if (sql.startsWith('UPDATE incidents SET escalated = TRUE')) {
