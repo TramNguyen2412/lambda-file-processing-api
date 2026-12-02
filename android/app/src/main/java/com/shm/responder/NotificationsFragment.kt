@@ -2,6 +2,7 @@ package com.shm.responder
 
 import android.content.Intent
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -45,6 +46,10 @@ class NotificationsFragment : Fragment() {
                     if (!isAdded) return@onSuccess
                     requireActivity().runOnUiThread {
                         swipeRefresh.isRefreshing = false
+                        val newestUnread = list.firstOrNull { it.readAt == null }
+                        if (newestUnread != null) {
+                            (activity as? MainActivity)?.maybeShowInAppBanner(newestUnread)
+                        }
                         renderList(list)
                     }
                 }
@@ -75,57 +80,110 @@ class NotificationsFragment : Fragment() {
             return
         }
 
-        list.forEach { n ->
-            val isUnread = n.readAt == null
-            val card = UiHelpers.makeRoundedCard(requireContext(), bottomMarginDp = 10)
-            if (isUnread) {
-                card.setBackgroundColor(ContextCompat.getColor(requireContext(), R.color.shm_blue_soft))
-            }
+        val todayItems = list.filter { UiHelpers.isToday(it.createdAt) }
+        val earlierItems = list.filter { !UiHelpers.isToday(it.createdAt) }
 
-            val topRow = LinearLayout(requireContext()).apply { orientation = LinearLayout.HORIZONTAL }
-            val titleTv = TextView(requireContext()).apply {
-                text = n.title
-                setTextColor(ContextCompat.getColor(context, R.color.shm_text))
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val timeTv = TextView(requireContext()).apply {
-                text = n.createdAt.take(16).replace("T", " ")
-                setTextColor(ContextCompat.getColor(context, R.color.shm_muted))
-                textSize = 11f
-            }
-            topRow.addView(titleTv)
-            topRow.addView(timeTv)
-
-            val bodyTv = TextView(requireContext()).apply {
-                text = n.body
-                setTextColor(ContextCompat.getColor(context, R.color.shm_text))
-                textSize = 13f
-                setPadding(0, UiHelpers.dp(context, 4), 0, 0)
-            }
-            card.addView(topRow)
-            card.addView(bodyTv)
-
-            card.setOnClickListener {
-                if (isUnread) {
-                    Thread {
-                        runCatching { session.apiClient().markNotificationRead(n.notificationId) }
-                    }.start()
-                }
-                val wsId = n.workspaceId.ifBlank { session.store.getWorkspaceId().orEmpty() }
-                if (!n.incidentId.isNullOrBlank() && wsId.isNotBlank()) {
-                    startActivity(
-                        Intent(requireContext(), IncidentDetailActivity::class.java).apply {
-                            putExtra(IncidentDetailActivity.EXTRA_WORKSPACE_ID, wsId)
-                            putExtra(IncidentDetailActivity.EXTRA_INCIDENT_ID, n.incidentId)
-                        },
-                    )
-                } else {
-                    loadNotifications()
-                }
-            }
-            listContainer.addView(card)
+        if (todayItems.isNotEmpty()) {
+            listContainer.addView(makeGroupHeader("Hôm nay"))
+            todayItems.forEach { listContainer.addView(makeNotifCard(it)) }
         }
+        if (earlierItems.isNotEmpty()) {
+            listContainer.addView(makeGroupHeader("Trước đó"))
+            earlierItems.forEach { listContainer.addView(makeNotifCard(it)) }
+        }
+    }
+
+    private fun makeGroupHeader(label: String): TextView {
+        return TextView(requireContext()).apply {
+            text = label
+            setTextColor(ContextCompat.getColor(context, R.color.shm_muted))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, UiHelpers.dp(context, 6), 0, UiHelpers.dp(context, 8))
+        }
+    }
+
+    private fun notifIcon(type: String, title: String): String {
+        return when (type.uppercase()) {
+            "INCIDENT_RESOLVED" -> "✅"
+            "INCIDENT_ESCALATED" -> "🚨"
+            "INCIDENT_CREATED" -> "🔥"
+            "INCIDENT_ASSIGNED", "INCIDENT_MENTIONED" -> "💬"
+            "MONITOR_STATUS_CHANGED" -> if (title.contains("up", ignoreCase = true)) "🟢" else "⚠️"
+            "REPORT_GENERATED" -> "📊"
+            else -> "🔔"
+        }
+    }
+
+    private fun makeNotifCard(n: NotificationItem): LinearLayout {
+        val isUnread = n.readAt == null
+        val card = UiHelpers.makeRoundedCard(requireContext(), bottomMarginDp = 10)
+        if (isUnread) {
+            card.background = GradientDrawable().apply {
+                cornerRadius = UiHelpers.dp(requireContext(), 14).toFloat()
+                setColor(ContextCompat.getColor(requireContext(), R.color.shm_blue_soft))
+                setStroke(UiHelpers.dp(requireContext(), 1), ContextCompat.getColor(requireContext(), R.color.shm_blue))
+            }
+        }
+
+        val topRow = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        if (isUnread) {
+            val dot = View(requireContext()).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(ContextCompat.getColor(requireContext(), R.color.shm_ok))
+                }
+                layoutParams = LinearLayout.LayoutParams(UiHelpers.dp(requireContext(), 8), UiHelpers.dp(requireContext(), 8)).apply {
+                    marginEnd = UiHelpers.dp(requireContext(), 6)
+                }
+            }
+            topRow.addView(dot)
+        }
+        val titleTv = TextView(requireContext()).apply {
+            text = "${notifIcon(n.type, n.title)} ${n.title}"
+            setTextColor(ContextCompat.getColor(context, R.color.shm_text))
+            textSize = 14f
+            setTypeface(null, if (isUnread) Typeface.BOLD else Typeface.NORMAL)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val timeTv = TextView(requireContext()).apply {
+            text = UiHelpers.formatRelativeTime(n.createdAt)
+            setTextColor(ContextCompat.getColor(context, R.color.shm_muted))
+            textSize = 11f
+        }
+        topRow.addView(titleTv)
+        topRow.addView(timeTv)
+
+        val bodyTv = TextView(requireContext()).apply {
+            text = n.body
+            setTextColor(ContextCompat.getColor(context, R.color.shm_text))
+            textSize = 13f
+            setPadding(0, UiHelpers.dp(context, 4), 0, 0)
+        }
+        card.addView(topRow)
+        card.addView(bodyTv)
+
+        card.setOnClickListener {
+            if (isUnread) {
+                Thread { runCatching { session.apiClient().markNotificationRead(n.notificationId) } }.start()
+            }
+            val wsId = n.workspaceId.ifBlank { session.store.getWorkspaceId().orEmpty() }
+            if (!n.incidentId.isNullOrBlank() && wsId.isNotBlank()) {
+                startActivity(
+                    Intent(requireContext(), IncidentDetailActivity::class.java).apply {
+                        putExtra(IncidentDetailActivity.EXTRA_WORKSPACE_ID, wsId)
+                        putExtra(IncidentDetailActivity.EXTRA_INCIDENT_ID, n.incidentId)
+                    },
+                )
+            } else if (n.type.equals("MONITOR_STATUS_CHANGED", ignoreCase = true)) {
+                startActivity(Intent(requireContext(), MonitorsActivity::class.java))
+            } else {
+                loadNotifications()
+            }
+        }
+        return card
     }
 }

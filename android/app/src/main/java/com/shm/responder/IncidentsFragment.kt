@@ -48,6 +48,10 @@ class IncidentsFragment : Fragment() {
 
     private fun loadIncidents() {
         val wsId = session.store.getWorkspaceId() ?: return
+        if (allIncidents.isEmpty()) {
+            listContainer.removeAllViews()
+            repeat(3) { listContainer.addView(UiHelpers.makeSkeletonCard(requireContext())) }
+        }
         swipeRefresh.isRefreshing = true
         errorText.visibility = View.GONE
         Thread {
@@ -93,7 +97,11 @@ class IncidentsFragment : Fragment() {
 
         val wsId = session.store.getWorkspaceId().orEmpty()
         filtered.forEach { inc ->
-            val card = UiHelpers.makeRoundedCard(requireContext(), bottomMarginDp = 10)
+            val card = UiHelpers.makeCardWithLeftBorder(
+                requireContext(),
+                UiHelpers.severityBorderColor(inc.severity),
+                bottomMarginDp = 10,
+            )
             val badgeRow = LinearLayout(requireContext()).apply { orientation = LinearLayout.HORIZONTAL }
             val (sevBg, sevFg) = UiHelpers.severityColors(inc.severity)
             val sevPill = UiHelpers.makePill(requireContext(), inc.severity.uppercase(), sevBg, sevFg)
@@ -124,7 +132,7 @@ class IncidentsFragment : Fragment() {
                 setPadding(0, UiHelpers.dp(context, 8), 0, UiHelpers.dp(context, 4))
             }
             val metaTv = TextView(requireContext()).apply {
-                text = listOfNotNull(inc.serviceName.takeIf { it.isNotBlank() }, inc.createdAt.take(19).replace("T", " "))
+                text = listOfNotNull(inc.serviceName.takeIf { it.isNotBlank() }, UiHelpers.formatRelativeTime(inc.createdAt))
                     .joinToString(" • ")
                 setTextColor(ContextCompat.getColor(context, R.color.shm_muted))
                 textSize = 12f

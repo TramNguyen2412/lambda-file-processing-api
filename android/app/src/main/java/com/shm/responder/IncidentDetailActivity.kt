@@ -8,6 +8,7 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
@@ -36,6 +37,11 @@ class IncidentDetailActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_incident_detail)
+        UiHelpers.applySafeInsets(
+            findViewById(R.id.detailRoot),
+            topView = findViewById(R.id.detailHeaderBar),
+            bottomView = findViewById(R.id.detailCommentBox),
+        )
         session = AppSessionManager(this)
 
         workspaceId = intent.getStringExtra(EXTRA_WORKSPACE_ID) ?: session.store.getWorkspaceId().orEmpty()
@@ -58,13 +64,26 @@ class IncidentDetailActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.detailBackBtn).setOnClickListener { finish() }
 
         ackBtn.setOnClickListener { performAction("Acknowledged") { session.apiClient().acknowledgeIncident(workspaceId, incidentId) } }
-        resolveBtn.setOnClickListener { performAction("Resolved") { session.apiClient().resolveIncident(workspaceId, incidentId) } }
+        resolveBtn.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Resolve Incident")
+                .setMessage("Mark this incident as resolved? Resolved incidents cannot be reopened.")
+                .setPositiveButton("Resolve") { _, _ ->
+                    performAction("Resolved") { session.apiClient().resolveIncident(workspaceId, incidentId) }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
         postCommentBtn.setOnClickListener {
             val body = commentInput.text?.toString()?.trim().orEmpty()
             if (body.isBlank()) return@setOnClickListener
+            postCommentBtn.text = "..."
             performAction("Comment posted") {
                 session.apiClient().addIncidentComment(workspaceId, incidentId, body)
-                runOnUiThread { commentInput.setText("") }
+                runOnUiThread {
+                    commentInput.setText("")
+                    postCommentBtn.text = "Send"
+                }
             }
         }
 
@@ -134,9 +153,9 @@ class IncidentDetailActivity : AppCompatActivity() {
         titleText.text = inc.title
         val metaParts = mutableListOf<String>()
         if (inc.serviceName.isNotBlank()) metaParts.add("Service: ${inc.serviceName}")
-        if (inc.createdAt.isNotBlank()) metaParts.add("Created: ${inc.createdAt.take(19).replace("T", " ")}")
-        if (!inc.acknowledgedAt.isNullOrBlank()) metaParts.add("Acked: ${inc.acknowledgedAt.take(19).replace("T", " ")}")
-        if (!inc.resolvedAt.isNullOrBlank()) metaParts.add("Resolved: ${inc.resolvedAt.take(19).replace("T", " ")}")
+        if (inc.createdAt.isNotBlank()) metaParts.add("Created: ${UiHelpers.formatLocalDateTime(inc.createdAt)} (${UiHelpers.formatRelativeTime(inc.createdAt)})")
+        if (!inc.acknowledgedAt.isNullOrBlank()) metaParts.add("Acked: ${UiHelpers.formatLocalDateTime(inc.acknowledgedAt)}")
+        if (!inc.resolvedAt.isNullOrBlank()) metaParts.add("Resolved: ${UiHelpers.formatLocalDateTime(inc.resolvedAt)}")
         metaText.text = metaParts.joinToString("\n")
         descText.text = inc.description.ifBlank { "No additional description provided." }
 
@@ -148,12 +167,13 @@ class IncidentDetailActivity : AppCompatActivity() {
         resolveBtn.isEnabled = true
         commentBox.visibility = if (canRespond) View.VISIBLE else View.GONE
         postCommentBtn.isEnabled = true
+        postCommentBtn.text = "Send"
 
         timelineContainer.removeAllViews()
         detail.comments.forEach { c ->
             val card = UiHelpers.makeRoundedCard(this, bottomMarginDp = 8)
             val head = TextView(this).apply {
-                text = "${c.authorName} • ${c.createdAt.take(16).replace("T", " ")}"
+                text = "💬 ${c.authorName} • ${UiHelpers.formatLocalDateTime(c.createdAt)}"
                 setTextColor(ContextCompat.getColor(context, R.color.shm_blue_dark))
                 textSize = 12f
                 setTypeface(null, Typeface.BOLD)
@@ -168,12 +188,49 @@ class IncidentDetailActivity : AppCompatActivity() {
             card.addView(body)
             timelineContainer.addView(card)
         }
-        detail.events.forEach { e ->
-            val card = UiHelpers.makeRoundedCard(this, bottomMarginDp = 8)
+        detail.events.forEachIndexed { idx, e ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            val (dotColorRes, eventLabel) = formatEventMeta(e.eventType)
+            val rail = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(UiHelpers.dp(this@IncidentDetailActivity, 24), LinearLayout.LayoutParams.MATCH_PARENT)
+            }
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(ContextCompat.getColor(this@IncidentDetailActivity, dotColorRes))
+                }
+                layoutParams = LinearLayout.LayoutParams(UiHelpers.dp(this@IncidentDetailActivity, 10), UiHelpers.dp(this@IncidentDetailActivity, 10)).apply {
+                    topMargin = UiHelpers.dp(this@IncidentDetailActivity, 16)
+                }
+            }
+            rail.addView(dot)
+            if (idx < detail.events.lastIndex) {
+                val line = View(this).apply {
+                    setBackgroundColor(ContextCompat.getColor(this@IncidentDetailActivity, R.color.shm_border))
+                    layoutParams = LinearLayout.LayoutParams(UiHelpers.dp(this@IncidentDetailActivity, 2), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                        topMargin = UiHelpers.dp(this@IncidentDetailActivity, 4)
+                    }
+                }
+                rail.addView(line)
+            }
+            val card = UiHelpers.makeRoundedCard(this, bottomMarginDp = 8).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = UiHelpers.dp(this@IncidentDetailActivity, 8)
+                    bottomMargin = UiHelpers.dp(this@IncidentDetailActivity, 8)
+                }
+            }
             val head = TextView(this).apply {
-                text = "${e.eventType} • ${e.createdAt.take(16).replace("T", " ")}"
+                text = "$eventLabel • ${UiHelpers.formatLocalDateTime(e.createdAt)}"
                 setTextColor(ContextCompat.getColor(context, R.color.shm_muted))
-                textSize = 11f
+                textSize = 11.5f
                 setTypeface(null, Typeface.BOLD)
             }
             val body = TextView(this).apply {
@@ -184,10 +241,25 @@ class IncidentDetailActivity : AppCompatActivity() {
             }
             card.addView(head)
             card.addView(body)
-            timelineContainer.addView(card)
+            row.addView(rail)
+            row.addView(card)
+            timelineContainer.addView(row)
         }
         if (detail.comments.isEmpty() && detail.events.isEmpty()) {
             timelineContainer.addView(UiHelpers.makeEmptyState(this, "No timeline events yet."))
+        }
+    }
+
+    private fun formatEventMeta(eventType: String): Pair<Int, String> {
+        return when (eventType.uppercase()) {
+            "CREATED" -> R.color.shm_danger to "🔥 Sự cố được tạo"
+            "ACKNOWLEDGED" -> R.color.shm_blue to "👍 Đã nhận xử lý"
+            "STATUS_CHANGED" -> R.color.shm_orange to "🔄 Đổi trạng thái"
+            "ASSIGNED" -> R.color.shm_blue_dark to "👤 Đã phân công"
+            "ESCALATED" -> R.color.shm_warn to "🚨 Đã leo thang"
+            "RESOLVED" -> R.color.shm_ok to "✅ Đã giải quyết"
+            "PUBLIC_UPDATE" -> R.color.shm_blue to "📢 Cập nhật công khai"
+            else -> R.color.shm_muted to eventType
         }
     }
 

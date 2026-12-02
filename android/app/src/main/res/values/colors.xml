@@ -19,4 +19,22 @@
     <color name="shm_danger">#EF4444</color>
     <color name="shm_danger_soft">#FEF2F2</color>
     <color name="shm_danger_text">#B91C1C</color>
+
+    <!-- Severity & Status palette matching web -->
+    <color name="shm_sev1_bg">#FEE2E2</color>
+    <color name="shm_sev1_fg">#B91C1C</color>
+    <color name="shm_sev1_border">#EF4444</color>
+    <color name="shm_sev2_bg">#FFEDD5</color>
+    <color name="shm_sev2_fg">#C2410C</color>
+    <color name="shm_sev2_border">#F97316</color>
+    <color name="shm_sev3_bg">#FEF9C3</color>
+    <color name="shm_sev3_fg">#A16207</color>
+    <color name="shm_sev3_border">#EAB308</color>
+    <color name="shm_sev4_bg">#F1F5F9</color>
+    <color name="shm_sev4_fg">#475569</color>
+    <color name="shm_sev4_border">#94A3B8</color>
+    <color name="shm_orange">#F97316</color>
+    <color name="shm_orange_soft">#FFEDD5</color>
+    <color name="shm_orange_text">#C2410C</color>
+    <color name="shm_skeleton">#E2E8F0</color>
 </resources>

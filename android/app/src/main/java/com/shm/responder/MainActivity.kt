@@ -5,6 +5,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.View
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -17,6 +21,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var session: AppSessionManager
     private lateinit var bottomNav: BottomNavigationView
     private lateinit var topbarWsChip: TextView
+    private lateinit var inAppBanner: View
+    private lateinit var inAppBannerTitle: TextView
+    private lateinit var inAppBannerBody: TextView
+    private val bannerHandler = Handler(Looper.getMainLooper())
+    private var lastBannerNotifId: String? = null
+    private val hideBannerRunnable = Runnable { hideInAppBanner() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,6 +46,15 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         topbarWsChip = findViewById(R.id.topbarWsChip)
         bottomNav = findViewById(R.id.bottomNav)
+        inAppBanner = findViewById(R.id.inAppBanner)
+        inAppBannerTitle = findViewById(R.id.inAppBannerTitle)
+        inAppBannerBody = findViewById(R.id.inAppBannerBody)
+        UiHelpers.applySafeInsets(
+            findViewById(R.id.mainRoot),
+            topView = findViewById(R.id.mainTopBar),
+            bottomView = bottomNav,
+        )
+        findViewById<View>(R.id.inAppBannerDismiss).setOnClickListener { hideInAppBanner() }
 
         updateTopbarWorkspace()
         topbarWsChip.setOnClickListener {
@@ -86,6 +105,62 @@ class MainActivity : AppCompatActivity() {
         if (::bottomNav.isInitialized) {
             bottomNav.selectedItemId = menuItemId
         }
+    }
+
+    fun maybeShowInAppBanner(notif: NotificationItem) {
+        if (!::inAppBanner.isInitialized) return
+        if (lastBannerNotifId == notif.notificationId) return
+        lastBannerNotifId = notif.notificationId
+
+        inAppBannerTitle.text = notif.title
+        inAppBannerBody.text = notif.body
+        inAppBanner.visibility = View.VISIBLE
+        inAppBanner.translationY = -UiHelpers.dp(this, 80).toFloat()
+        inAppBanner.animate().translationY(0f).setDuration(220).start()
+
+        var downY = 0f
+        inAppBanner.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> downY = event.y
+                MotionEvent.ACTION_UP -> {
+                    if (downY - event.y > UiHelpers.dp(this, 24)) {
+                        hideInAppBanner()
+                        return@setOnTouchListener true
+                    }
+                    v.performClick()
+                }
+            }
+            false
+        }
+        inAppBanner.setOnClickListener {
+            hideInAppBanner()
+            Thread { runCatching { session.apiClient().markNotificationRead(notif.notificationId) } }.start()
+            val wsId = notif.workspaceId.ifBlank { session.store.getWorkspaceId().orEmpty() }
+            if (!notif.incidentId.isNullOrBlank() && wsId.isNotBlank()) {
+                startActivity(
+                    Intent(this, IncidentDetailActivity::class.java).apply {
+                        putExtra(IncidentDetailActivity.EXTRA_WORKSPACE_ID, wsId)
+                        putExtra(IncidentDetailActivity.EXTRA_INCIDENT_ID, notif.incidentId)
+                    },
+                )
+            } else if (notif.type.equals("MONITOR_STATUS_CHANGED", ignoreCase = true)) {
+                startActivity(Intent(this, MonitorsActivity::class.java))
+            } else {
+                switchToTab(R.id.nav_notifications)
+            }
+        }
+        bannerHandler.removeCallbacks(hideBannerRunnable)
+        bannerHandler.postDelayed(hideBannerRunnable, 6000)
+    }
+
+    private fun hideInAppBanner() {
+        if (!::inAppBanner.isInitialized || inAppBanner.visibility != View.VISIBLE) return
+        bannerHandler.removeCallbacks(hideBannerRunnable)
+        inAppBanner.animate()
+            .translationY(-UiHelpers.dp(this, 80).toFloat())
+            .setDuration(180)
+            .withEndAction { inAppBanner.visibility = View.GONE }
+            .start()
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {

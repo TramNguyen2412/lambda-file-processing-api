@@ -88,7 +88,7 @@ class MonitorsActivity : AppCompatActivity() {
                 setPadding(0, UiHelpers.dp(context, 4), 0, UiHelpers.dp(context, 2))
             }
             val metaTv = TextView(this).apply {
-                val checked = m.lastCheckedAt?.take(19)?.replace("T", " ") ?: "never"
+                val checked = if (m.lastCheckedAt.isNullOrBlank()) "never" else UiHelpers.formatRelativeTime(m.lastCheckedAt)
                 text = "${m.serviceName} • Every ${m.intervalSeconds}s • Last check: $checked"
                 setTextColor(ContextCompat.getColor(context, R.color.shm_muted))
                 textSize = 11f

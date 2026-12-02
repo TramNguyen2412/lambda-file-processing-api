@@ -29,8 +29,16 @@ class SettingsFragment : Fragment() {
             session.store.getUserEmail()
         view.findViewById<TextView>(R.id.settingsWsNameText).text =
             session.store.getWorkspaceName()
-        view.findViewById<TextView>(R.id.settingsWsRoleText).text =
-            "Role: ${session.store.getWorkspaceRole().uppercase()}"
+        val roleText = view.findViewById<TextView>(R.id.settingsWsRoleText)
+        val role = session.store.getWorkspaceRole().uppercase()
+        roleText.text = role
+        roleText.setBackgroundResource(R.drawable.bg_pill)
+        roleText.setPadding(
+            UiHelpers.dp(requireContext(), 10),
+            UiHelpers.dp(requireContext(), 4),
+            UiHelpers.dp(requireContext(), 10),
+            UiHelpers.dp(requireContext(), 4),
+        )
 
         fcmStatusText = view.findViewById(R.id.settingsFcmStatusText)
         fcmStatusText.text = session.store.getFcmStatusSummary()
