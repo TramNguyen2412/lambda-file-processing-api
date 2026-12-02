@@ -246,6 +246,21 @@ export function IncidentPanel({
     }
   }
 
+  async function handleDeletePolicy(policyId: string, name: string) {
+    if (!window.confirm(`Delete escalation policy "${name}"?`)) return;
+    onError('');
+    try {
+      await apiFetch(`/api/workspaces/${workspaceId}/escalation-policies/${policyId}`, {
+        method: 'DELETE',
+        token,
+        onColdResume,
+      });
+      await loadList();
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  }
+
   if (selected) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -499,8 +514,18 @@ export function IncidentPanel({
         )}
         <div className="row">
           {policies.map((p) => (
-            <span key={p.policy_id} className="badge">
-              {p.name}: {p.unacked_after_minutes}m → {p.escalate_to_role}
+            <span key={p.policy_id} className="badge" style={{ gap: 8 }}>
+              <span>{p.name}: {p.unacked_after_minutes}m → {p.escalate_to_role}</span>
+              {canAdmin && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  style={{ color: '#dc2626', padding: 0, fontSize: 12 }}
+                  onClick={() => handleDeletePolicy(p.policy_id, p.name)}
+                >
+                  Delete
+                </button>
+              )}
             </span>
           ))}
         </div>

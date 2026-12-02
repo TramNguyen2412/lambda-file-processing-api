@@ -811,7 +811,8 @@ button.secondary {
 }
 
 button.secondary:hover:not(:disabled) {
-  background: #f8fafc;
+  background: #f1f5f9;
+  color: var(--text);
 }
 
 button.danger {
